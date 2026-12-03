@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from telethon import errors, functions, types
 
-from auto_accept.kube import Conflict, Kubernetes, LeaseLost
+from auto_accept.kube import Conflict, Kubernetes, LeaseLost, api_endpoint
 from auto_accept.rate import AccountPaused, Gate, PolicyChanged, WriteBudgetReached, classify, write_guard
 
 
@@ -118,6 +118,11 @@ class AccountSafetyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KubeTests(unittest.IsolatedAsyncioTestCase):
+    def test_uses_injected_api_address_without_dns(self):
+        for host, expected in (("192.0.2.1", "192.0.2.1"), ("2001:db8::1", "[2001:db8::1]")):
+            env = {"KUBERNETES_SERVICE_HOST": host, "KUBERNETES_SERVICE_PORT": "6443"}
+            self.assertEqual(api_endpoint(env), f"https://{expected}:6443")
+
     async def test_conflict_retries_against_new_state(self):
         api = object.__new__(Kubernetes)
         api.cache = {}

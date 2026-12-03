@@ -23,8 +23,17 @@ class LeaseLost(Exception):
     pass
 
 
+def api_endpoint(environ):
+    host = environ["KUBERNETES_SERVICE_HOST"]
+    if ":" in host:
+        host = f"[{host}]"
+    port = int(environ["KUBERNETES_SERVICE_PORT"])
+    return f"https://{host}:{port}"
+
+
 class Kubernetes:
     def __init__(self):
+        self.endpoint = api_endpoint(os.environ)
         self.name = os.environ["RESOURCE_NAME"]
         ns = quote(os.environ["POD_NAMESPACE"], safe="")
         self.paths = {"cm": f"/api/v1/namespaces/{ns}/configmaps/",
@@ -39,7 +48,7 @@ class Kubernetes:
         self.cache_locks = {}
 
     def _request(self, kind, suffix, obj):
-        url = "https://kubernetes.default.svc" + self.paths[kind] + self.name + "-" + suffix
+        url = self.endpoint + self.paths[kind] + self.name + "-" + suffix
         req = Request(url, method="GET" if obj is None else "PUT",
                       data=None if obj is None else json.dumps(obj).encode(),
                       headers={"Content-Type": "application/json",
