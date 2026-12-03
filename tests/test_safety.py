@@ -1,0 +1,144 @@
+import asyncio
+import copy
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from telethon import errors, functions, types
+
+from auto_accept.kube import Conflict, Kubernetes, LeaseLost
+from auto_accept.rate import AccountPaused, Gate, PolicyChanged, WriteBudgetReached, classify, write_guard
+
+
+class MemoryStore:
+    def __init__(self):
+        self.data = {}
+
+    async def change(self, edit, suffix="state"):
+        state = copy.deepcopy(self.data.get(suffix, {}))
+        if edit(state):
+            self.data[suffix] = state
+        return state
+
+    async def state(self, suffix="state"):
+        return copy.deepcopy(self.data.get(suffix, {}))
+
+
+class AccountSafetyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.kube = MemoryStore()
+        self.cfg = SimpleNamespace(dry_run=False, rpc_spacing=10, writes_per_hour=10, resume_token="")
+        self.a, self.b = (Gate(self.kube, lambda: self.cfg, Mock()) for _ in range(2))
+
+    async def test_flood_wait_applies_across_sessions_and_survives_restart(self):
+        with patch("auto_accept.rate.time.time", return_value=1000):
+            sender = AsyncMock(side_effect=errors.FloodWaitError(None, capture=42))
+            with self.assertRaises(errors.FloodWaitError):
+                await self.a.call(False, sender)
+            self.assertEqual(self.kube.data["budget"]["until"], 1102)
+        other = AsyncMock()
+        for stamp in (1043, 1101):
+            with patch("auto_accept.rate.time.time", return_value=stamp), self.assertRaises(AccountPaused):
+                await self.b.call(False, other)
+        other.assert_not_awaited()
+        with patch("auto_accept.rate.time.time", return_value=1103):
+            await self.b.call(False, other)
+        other.assert_awaited_once()
+
+    async def test_spam_signal_needs_token_and_preserves_budget(self):
+        with self.assertRaises(errors.PeerFloodError):
+            await self.a.call(False, AsyncMock(side_effect=errors.PeerFloodError(None)))
+        b = self.kube.data["budget"]
+        with self.assertRaises(AccountPaused):
+            await self.b.call(False, AsyncMock())
+        self.cfg.resume_token = b["hold"]
+        with patch("auto_accept.rate.time.time", return_value=time.time() + 20):
+            await self.b.call(False, AsyncMock())
+        self.assertNotIn("hold", self.kube.data["budget"])
+
+    async def test_hour_limit_shared_restart_and_dry_run(self):
+        token = write_guard.set(AsyncMock())
+        self.addCleanup(write_guard.reset, token)
+        for i in range(10):
+            with patch("auto_accept.rate.time.time", return_value=10000 + i * 15):
+                await self.a.call(True, AsyncMock())
+        other = AsyncMock()
+        with patch("auto_accept.rate.time.time", return_value=13599), self.assertRaises(WriteBudgetReached):
+            await self.b.call(True, other)
+        other.assert_not_awaited()
+        self.cfg.dry_run = True
+        with patch("auto_accept.rate.time.time", return_value=13601), self.assertRaises(PolicyChanged):
+            await self.b.call(True, other)
+        other.assert_not_awaited()
+
+    async def test_exclusive_inflight_reservation(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow():
+            entered.set()
+            await release.wait()
+
+        a = asyncio.create_task(self.a.call(False, slow))
+        await entered.wait()
+        b_send = AsyncMock()
+        b = asyncio.create_task(self.b.call(False, b_send))
+        await asyncio.sleep(0)
+        b_send.assert_not_awaited()
+        b.cancel()
+        await asyncio.gather(b, return_exceptions=True)
+        release.set()
+        await a
+
+    async def test_unknown_crashed_attempt_blocks_new_traffic(self):
+        self.kube.data["budget"] = {"inflight": {"token": "attempt", "time": time.time() - 100}}
+        sender = AsyncMock()
+        with self.assertRaises(AccountPaused):
+            await self.b.call(False, sender)
+        sender.assert_not_awaited()
+
+    def test_only_supported_application_methods_are_sent(self):
+        write = functions.messages.DeleteChatUserRequest(4, 8)
+        self.assertTrue(classify(functions.InvokeWithoutUpdatesRequest(write)))
+        self.assertFalse(classify(functions.updates.GetStateRequest()))
+        with self.assertRaises(AccountPaused):
+            classify(functions.contacts.GetContactsRequest(0))
+
+    async def test_sender_hook_preserves_keepalive_and_budgets_wrapped_reads(self):
+        send = Mock(return_value=asyncio.get_running_loop().create_future())
+        send.return_value.set_result("ok")
+        client = SimpleNamespace(_sender=SimpleNamespace(send=send))
+        self.a.install(client)
+        self.assertIs(client._sender.send(functions.PingRequest(123)), send.return_value)
+        self.assertFalse(self.kube.data)
+        self.assertEqual(await client._sender.send(functions.InvokeWithoutUpdatesRequest(
+            functions.users.GetUsersRequest([types.InputUserSelf()]))), "ok")
+        self.assertIn("last", self.kube.data["budget"])
+
+
+class KubeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_conflict_retries_against_new_state(self):
+        api = object.__new__(Kubernetes)
+        api.request = AsyncMock(side_effect=[
+            {"metadata": {"resourceVersion": "1"}}, Conflict(),
+            {"metadata": {"resourceVersion": "2"}, "data": {"state.json": '{"other":1}'}}, {},
+        ])
+        await api.change(lambda s: s.setdefault("mine", 2))
+        last = api.request.await_args.args[-1]
+        self.assertEqual(last["metadata"]["resourceVersion"], "2")
+        self.assertEqual(last["data"]["state.json"], '{"mine":2,"other":1}')
+
+    async def test_lease_takeover_requires_full_observed_ttl(self):
+        api = object.__new__(Kubernetes)
+        api.observed, api.identity = {}, "new"
+        held = {"metadata": {"resourceVersion": "1"}, "spec": {"holderIdentity": "old"}}
+        api.request = AsyncMock(side_effect=lambda *args: copy.deepcopy(held))
+        for stamp in (100, 140):
+            with patch("auto_accept.kube.time.monotonic", return_value=stamp):
+                self.assertIsNone(await api.acquire("shard-1"))
+        with patch("auto_accept.kube.time.monotonic", return_value=146):
+            lease = await api.acquire("shard-1")
+            lease.check()
+        with patch("auto_accept.kube.time.monotonic", return_value=170), self.assertRaises(LeaseLost):
+            lease.check()
