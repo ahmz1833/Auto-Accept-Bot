@@ -101,7 +101,7 @@ class Gate:
                     if now - pending["time"] > 90:
                         emit("ambiguous_rpc", resume_token=pending["token"])
                         raise AccountPaused
-                    wait = 1
+                    wait = 5
                     return False
                 if pending and now - pending["time"] <= 90:
                     raise AccountPaused
@@ -123,7 +123,7 @@ class Gate:
             await self.kube.change(reserve, "budget")
             if not wait:
                 break
-            await asyncio.sleep(min(wait, 5))
+            await asyncio.sleep(min(wait, 15))
 
         signal = None
         seconds = 0
@@ -149,6 +149,8 @@ class Gate:
                     raise AccountPaused
                 state.pop("inflight")
                 state["last"] = time.time()
+                if write:
+                    state["writes"][-1] = state["last"]
                 if signal == "manual":
                     state["hold"] = token
                 elif signal == "timed":

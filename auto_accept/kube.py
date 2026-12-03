@@ -1,6 +1,7 @@
 """Small in-cluster client for named objects. All writes use resourceVersion."""
 
 import asyncio
+from copy import deepcopy
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
@@ -34,6 +35,8 @@ class Kubernetes:
             context=ssl.create_default_context(cafile=str(base / "ca.crt"))))
         self.identity = str(uuid.uuid4())
         self.observed = {}
+        self.cache = {}
+        self.cache_locks = {}
 
     def _request(self, kind, suffix, obj):
         url = "https://kubernetes.default.svc" + self.paths[kind] + self.name + "-" + suffix
@@ -56,6 +59,17 @@ class Kubernetes:
         cm = await self.request("cm", suffix)
         return json.loads(cm.get("data", {}).get("state.json", "{}"))
 
+    async def cached_state(self, suffix="state"):
+        # Sampling is only for readiness and deciding whether to try work.
+        # Writes and lease decisions always use current resource versions.
+        lock = self.cache_locks.setdefault(suffix, asyncio.Lock())
+        async with lock:
+            seen, value = self.cache.get(suffix, (float("-inf"), None))
+            if time.monotonic() - seen >= 15:
+                value = await self.state(suffix)
+                self.cache[suffix] = (time.monotonic(), value)
+            return value
+
     async def change(self, edit, suffix="state"):
         for _ in range(16):
             cm = await self.request("cm", suffix)
@@ -68,6 +82,7 @@ class Kubernetes:
             cm["data"] = {"state.json": encoded}
             try:
                 await self.request("cm", suffix, cm)
+                self.cache[suffix] = (time.monotonic(), state)
                 return state
             except Conflict:
                 await asyncio.sleep(0.05)
@@ -84,37 +99,39 @@ class Kubernetes:
             if rv != seen_rv:
                 self.observed[suffix] = (rv, now)
                 return None
-            if now - seen_at < max(45, spec.get("leaseDurationSeconds", 45)):
+            if now - seen_at < max(90, spec.get("leaseDurationSeconds", 90)):
                 return None
         timestamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-        obj["spec"] = {"holderIdentity": self.identity, "leaseDurationSeconds": 45,
+        obj["spec"] = {"holderIdentity": self.identity, "leaseDurationSeconds": 90,
                        "acquireTime": timestamp, "renewTime": timestamp}
         try:
-            await self.request("lease", suffix, obj)
+            owned = await self.request("lease", suffix, obj)
         except Conflict:
             return None
-        return Lease(self, suffix, now)
+        return Lease(self, suffix, now, owned)
 
 
 class Lease:
-    def __init__(self, kube, suffix, since):
+    def __init__(self, kube, suffix, since, owned):
         self.kube = kube
         self.suffix = suffix
-        self.deadline = since + 23
+        self.deadline = since + 50
+        self.owned = owned
 
     def check(self):
         if time.monotonic() >= self.deadline:
             raise LeaseLost
 
     async def update(self, release=False):
-        obj = await self.kube.request("lease", self.suffix)
+        # Reuse the server-returned resourceVersion. A changed lease yields HTTP 409.
+        obj = deepcopy(self.owned)
         if obj["spec"].get("holderIdentity") != self.kube.identity:
             raise LeaseLost
         if release:
             obj["spec"]["holderIdentity"] = ""
         else:
             obj["spec"]["renewTime"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-        await self.kube.request("lease", self.suffix, obj)
+        self.owned = await self.kube.request("lease", self.suffix, obj)
 
     @asynccontextmanager
     async def held(self):
@@ -123,11 +140,11 @@ class Lease:
         async def renew():
             try:
                 while True:
-                    await asyncio.sleep(7)
+                    await asyncio.sleep(25)
                     self.check()
                     start = time.monotonic()
                     await self.update()
-                    self.deadline = start + 23
+                    self.deadline = start + 50
             except Exception:
                 self.deadline = 0
                 owner.cancel()

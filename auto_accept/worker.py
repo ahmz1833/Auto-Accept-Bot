@@ -210,7 +210,7 @@ class Worker:
         while True:
             try:
                 cfg, rev = self.settings()
-                state = await self.kube.state()
+                state = await self.kube.cached_state()
                 if controller:
                     # Readers recheck due work after acquiring the control lease.
                     due = (not fresh(state, rev, cfg.scan_seconds)

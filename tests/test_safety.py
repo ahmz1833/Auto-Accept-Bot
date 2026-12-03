@@ -120,6 +120,7 @@ class AccountSafetyTests(unittest.IsolatedAsyncioTestCase):
 class KubeTests(unittest.IsolatedAsyncioTestCase):
     async def test_conflict_retries_against_new_state(self):
         api = object.__new__(Kubernetes)
+        api.cache = {}
         api.request = AsyncMock(side_effect=[
             {"metadata": {"resourceVersion": "1"}}, Conflict(),
             {"metadata": {"resourceVersion": "2"}, "data": {"state.json": '{"other":1}'}}, {},
@@ -134,11 +135,25 @@ class KubeTests(unittest.IsolatedAsyncioTestCase):
         api.observed, api.identity = {}, "new"
         held = {"metadata": {"resourceVersion": "1"}, "spec": {"holderIdentity": "old"}}
         api.request = AsyncMock(side_effect=lambda *args: copy.deepcopy(held))
-        for stamp in (100, 140):
+        for stamp in (100, 180):
             with patch("auto_accept.kube.time.monotonic", return_value=stamp):
                 self.assertIsNone(await api.acquire("shard-1"))
-        with patch("auto_accept.kube.time.monotonic", return_value=146):
+        with patch("auto_accept.kube.time.monotonic", return_value=191):
             lease = await api.acquire("shard-1")
             lease.check()
-        with patch("auto_accept.kube.time.monotonic", return_value=170), self.assertRaises(LeaseLost):
+        with patch("auto_accept.kube.time.monotonic", return_value=245), self.assertRaises(LeaseLost):
             lease.check()
+
+    async def test_idle_loops_and_readiness_share_one_sample_per_object(self):
+        api = object.__new__(Kubernetes)
+        api.cache, api.cache_locks = {}, {}
+        api.state = AsyncMock(return_value={"generation": 1})
+        with patch("auto_accept.kube.time") as clock:
+            clock.monotonic.return_value = 100
+            for _ in range(5):
+                await asyncio.gather(api.cached_state(), api.cached_state(), api.cached_state("budget"))
+        self.assertEqual(api.state.await_count, 2)
+        with patch("auto_accept.kube.time") as clock:
+            clock.monotonic.return_value = 116
+            await api.cached_state()
+        self.assertEqual(api.state.await_count, 3)
