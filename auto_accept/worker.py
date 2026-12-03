@@ -94,8 +94,6 @@ class Worker:
                 queued = await cfg.policy.blacklist.read(self.api)
                 if not targets:
                     raise ValueError("no targets")
-                for ref in cfg.policy.references:
-                    await self.api.chat(ref)
                 canonical = await self.kube.request("cm", "config")
                 if self.settings()[1] != rev or digest(canonical["data"]["policy.toml"].encode()) != rev:
                     raise PolicyChanged
@@ -108,7 +106,8 @@ class Worker:
                 event = "policy_refreshed" if state["version"] == previous else "policy_loaded"
                 emit(event, f"Policy available for {len(targets)} watched chats with {len(allowed)} whitelisted users and {len(queued)} queued removals.",
                      targets=len(targets), whitelist_count=len(allowed), removal_count=len(queued),
-                     reference_groups=len(cfg.policy.references), dry_run=cfg.dry_run,
+                     reference_groups=len(cfg.policy.references), reference_roster_ttl_seconds=cfg.roster_ttl,
+                     reference_roster_retry_seconds=cfg.roster_retry, dry_run=cfg.dry_run,
                      read_spacing_seconds=cfg.read_spacing, write_spacing_seconds=cfg.write_spacing,
                      reads_per_minute=cfg.reads_per_minute, writes_per_hour=cfg.writes_per_hour,
                      scan_seconds=cfg.scan_seconds, scan_max_seconds=cfg.max_scan_seconds,
@@ -218,10 +217,13 @@ class Worker:
                 continue
             expires = None
             reason = "whitelist" if uid in allowed else None
+            unavailable = []
             if not reason:
                 for group in cfg.policy.references:
-                    membership = await self.members.lookup(self.api, version, cfg, group, uid, user)
-                    if membership.present:
+                    membership = await self.members.lookup(self.api, version, cfg, group, uid)
+                    if membership is None:
+                        unavailable.append(group)
+                    elif membership.present:
                         expires = membership.expires
                         reason = "reference"
                         break
@@ -252,6 +254,9 @@ class Worker:
                     else:
                         emit("request_already_handled", f"The join request for user {uid} in chat {chat} had already been handled.",
                              chat_id=chat, user_id=uid)
+            elif unavailable:
+                emit("request_pending", f"Leaving user {uid}'s request pending in chat {chat}. No available rule qualified the user and {len(unavailable)} reference roster(s) could not be checked.",
+                     chat_id=chat, user_id=uid, reason="reference_roster_unavailable", unavailable_reference_chats=unavailable)
             else:
                 emit("request_pending", f"Leaving user {uid}'s request pending in chat {chat}. The user did not match the whitelist or any reference group.",
                      chat_id=chat, user_id=uid, reason="no_matching_rule")

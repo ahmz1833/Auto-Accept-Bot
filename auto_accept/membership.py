@@ -1,52 +1,76 @@
-"""Bounded per-pod cache for confirmed reference-group membership results."""
+"""Keep complete Telegram reference rosters in worker memory for one policy generation."""
 
-from collections import OrderedDict
+import asyncio
 from dataclasses import dataclass
 import time
 
-from .audit import context, emit
+from telethon import errors
+
+from .audit import context, emit, explain, failure
+from .rate import restriction
+from .telegram import SourceError
+
+
+@dataclass(frozen=True)
+class Roster:
+    members: frozenset[int]
+    expires: float
 
 
 @dataclass(frozen=True)
 class Membership:
     present: bool
-    expires: float | None
+    expires: float
 
 
 class MembershipCache:
     def __init__(self):
         self.generation = None
-        self.entries = OrderedDict()
+        self.rosters = {}
+        self.retry_after = {}
 
-    async def lookup(self, api, generation, cfg, group, uid, user):
+    async def lookup(self, api, generation, cfg, group, uid):
+        # Each worker runs a single shard scan at a time.
         if generation != self.generation:
-            self.entries.clear()
+            self.rosters.clear()
+            self.retry_after.clear()
             self.generation = generation
-        key = (group, uid)
-        hit = self.entries.get(key)
-        if hit is not None and time.monotonic() < hit.expires:
-            self.entries.move_to_end(key)
-            self.report(group, uid, hit, "cache")
-            return hit
+        now = time.monotonic()
+        if now < self.retry_after.get(group, 0):
+            return None
+        roster = self.rosters.get(group)
+        source = "cache"
+        if roster is None or now >= roster.expires:
+            self.rosters.pop(group, None)
+            with context(reference_chat_id=group, operation="refresh_reference_roster"):
+                emit("reference_roster_refreshing", f"Reading the complete member list for reference group {group}.")
+                try:
+                    deadline = now + cfg.roster_ttl
+                    async with asyncio.timeout(cfg.roster_ttl):
+                        members = await api.roster(await api.chat(group))
+                    if time.monotonic() >= deadline:
+                        raise SourceError("the roster TTL elapsed before the last page arrived")
+                except (ValueError, errors.RPCError, TimeoutError) as exc:
+                    if restriction(exc):
+                        raise
+                    self.retry_after[group] = time.monotonic() + cfg.roster_retry
+                    detail = str(exc) if isinstance(exc, SourceError) else explain(exc)
+                    emit("reference_roster_unavailable",
+                         f"Could not verify the complete member list for reference group {group}. {detail}. "
+                         f"Other admission rules remain available. This group can retry in {cfg.roster_retry} seconds.",
+                         level="warning", retry_seconds=cfg.roster_retry, **failure(exc))
+                    return None
+                roster = Roster(members, deadline)
+                self.rosters[group] = roster
+                self.retry_after.pop(group, None)
+                source = "telegram"
+                emit("reference_roster_loaded", f"Cached all {len(members)} members of reference group {group}.",
+                     members=len(members), ttl_seconds=cfg.roster_ttl,
+                     refresh_seconds=round(time.monotonic() - now, 1))
 
-        with context(user_id=uid, reference_chat_id=group, operation="check_reference_membership"):
-            present = await api.member(await api.chat(group), user)
-        ttl = cfg.member_positive_ttl if present else cfg.member_negative_ttl
-        answer = Membership(present, time.monotonic() + ttl if ttl else None)
-        if ttl:
-            self.entries[key] = answer
-            self.entries.move_to_end(key)
-            if len(self.entries) > cfg.member_cache_size:
-                self.entries.popitem(last=False)
-        else:
-            self.entries.pop(key, None)
-        self.report(group, uid, answer, "telegram")
-        return answer
-
-    @staticmethod
-    def report(group, uid, answer, source):
-        status = "is a member of" if answer.present else "is absent from"
-        effect = "This group qualifies the user for approval." if answer.present else "This group does not qualify the user for approval."
-        ttl = max(0, round(answer.expires - time.monotonic())) if answer.expires else 0
-        emit("reference_membership", f"User {uid} {status} reference group {group}. {effect}",
-             user_id=uid, reference_chat_id=group, member=answer.present, source=source, ttl_remaining_seconds=ttl)
+        present = uid in roster.members
+        status = "is a member of" if present else "is absent from"
+        emit("reference_membership", f"User {uid} {status} reference group {group} according to its complete roster.",
+             user_id=uid, reference_chat_id=group, member=present, source=source,
+             ttl_remaining_seconds=max(0, round(roster.expires - time.monotonic())))
+        return Membership(present, roster.expires)

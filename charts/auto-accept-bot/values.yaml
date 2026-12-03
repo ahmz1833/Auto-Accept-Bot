@@ -20,9 +20,8 @@ policy: |
   scan_max_seconds = 600
   policy_refresh_seconds = 300
   policy_ttl_seconds = 600
-  membership_positive_ttl_seconds = 300
-  membership_negative_ttl_seconds = 60
-  membership_cache_size = 4096
+  reference_roster_ttl_seconds = 900
+  reference_roster_retry_seconds = 300
   read_spacing_seconds = 1
   write_spacing_seconds = 2
   reads_per_minute = 60

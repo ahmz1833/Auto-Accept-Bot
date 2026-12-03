@@ -1,9 +1,12 @@
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from telethon import errors
+
+from auto_accept.telegram import SourceError
 from auto_accept.config import Config, ConfigError
 from auto_accept.membership import MembershipCache
-from auto_accept.rate import PolicyChanged, write_guard
+from auto_accept.rate import AccountPaused, PolicyChanged, write_guard
 from auto_accept.worker import Worker, fresh
 
 
@@ -13,42 +16,62 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.cache = MembershipCache()
         self.api = AsyncMock()
 
-    async def lookup(self, uid, generation="v1"):
-        return await self.cache.lookup(self.api, generation, self.cfg, -22, uid, uid)
 
-    async def test_positive_and_negative_expire_independently(self):
-        self.api.member.side_effect = [True, False, True, False]
+    async def lookup(self, uid, generation="v1", group=-22):
+        return await self.cache.lookup(self.api, generation, self.cfg, group, uid)
+
+    async def test_one_roster_serves_all_applicants_until_expiry(self):
+        self.api.roster.side_effect = [frozenset([2, 3]), frozenset([3, 4])]
         with patch("auto_accept.membership.time") as clock:
-            clock.monotonic.return_value = 1000
+            clock.monotonic.return_value = 100
             self.assertTrue((await self.lookup(2)).present)
-            self.assertFalse((await self.lookup(3)).present)
-            clock.monotonic.return_value = 1059
-            self.assertFalse((await self.lookup(3)).present)
-            clock.monotonic.return_value = 1060
+            clock.monotonic.return_value = 999
             self.assertTrue((await self.lookup(3)).present)
-            clock.monotonic.return_value = 1299
-            self.assertTrue((await self.lookup(2)).present)
-            clock.monotonic.return_value = 1300
+            self.assertFalse((await self.lookup(4)).present)
+            self.api.roster.assert_awaited_once()
+            clock.monotonic.return_value = 1000
+            self.assertTrue((await self.lookup(4)).present)
             self.assertFalse((await self.lookup(2)).present)
-        self.assertEqual(self.api.member.await_count, 4)
+        self.assertEqual(self.api.roster.await_count, 2)
+        self.api.member.assert_not_awaited()
 
-    async def test_generation_eviction_and_errors(self):
-        self.cfg = Config.decode(b"[worker]\nmembership_cache_size=1\n[policy]\nchats=[-10]")
-        self.api.member.side_effect = [True, True, False, RuntimeError(), True]
-        await self.lookup(2)
-        await self.lookup(3)
-        self.assertFalse((await self.lookup(2)).present)
-        with self.assertRaises(RuntimeError):
-            await self.lookup(2, "v2")
-        self.assertTrue((await self.lookup(2, "v2")).present)
-        self.assertEqual(self.api.member.await_count, 5)
+    async def test_expired_group_failure_isolated_and_retries(self):
+        self.api.roster.side_effect = [frozenset([2]), SourceError("partial"), frozenset([3]), frozenset([4])]
+        with patch("auto_accept.membership.time") as clock:
+            clock.monotonic.return_value = 0
+            self.assertTrue((await self.lookup(2)).present)
+            clock.monotonic.return_value = 900
+            self.assertIsNone(await self.lookup(2))
+            self.assertTrue((await self.lookup(3, group=-23)).present)
+            clock.monotonic.return_value = 1199
+            self.assertIsNone(await self.lookup(5))
+            self.assertEqual(self.api.roster.await_count, 3)
+            clock.monotonic.return_value = 1200
+            self.assertTrue((await self.lookup(4)).present)
+            self.assertFalse((await self.lookup(2)).present)
 
-    async def test_zero_disables_reuse(self):
-        self.cfg = Config.decode(b"[worker]\nmembership_positive_ttl_seconds=0\n[policy]\nchats=[-10]")
-        self.api.member.return_value = True
-        self.assertIsNone((await self.lookup(2)).expires)
-        await self.lookup(2)
-        self.assertEqual(self.api.member.await_count, 2)
+    async def test_policy_generation_clears_both_rosters_and_retry_times(self):
+        self.api.roster.side_effect = [frozenset([2]), SourceError("hidden"), frozenset([3]), frozenset()]
+        self.assertTrue((await self.lookup(2)).present)
+        self.assertIsNone(await self.lookup(2, group=-23))
+        self.assertTrue((await self.lookup(3, "v2", group=-23)).present)
+        self.assertFalse((await self.lookup(2, "v2")).present)
+
+    async def test_account_guard_signals_propagate(self):
+        for exc in [errors.FloodWaitError(None, capture=30), errors.PeerFloodError(None), AccountPaused()]:
+            self.api.roster.side_effect = exc
+            with self.assertRaises(type(exc)):
+                await self.lookup(2)
+
+    def test_roster_settings(self):
+        def config(settings):
+            return Config.decode(b"[worker]\n" + settings + b"\n[policy]\nchats=[-12]")
+        legacy = config(b"membership_positive_ttl_seconds=300\nmembership_negative_ttl_seconds=60\nmembership_cache_size=4096")
+        self.assertEqual(legacy.roster_ttl, 900)
+        cfg = config(b"reference_roster_ttl_seconds=1800\nreference_roster_retry_seconds=60")
+        self.assertEqual((cfg.roster_ttl, cfg.roster_retry), (1800, 60))
+        with self.assertRaises(ConfigError):
+            config(b"reference_roster_ttl_seconds=0")
 
     def test_snapshot_expiry_and_invalid_config(self):
         with patch("auto_accept.worker.time") as clock:
@@ -70,11 +93,11 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         async def pending(peer):
             yield 42, 42
         self.api.pending = pending
-        self.api.member.return_value = True
+        self.api.roster.return_value = frozenset([42])
         state = {"version":"v1", "queued":[], "allowed":[]}
         with patch("auto_accept.worker.time") as clock, patch("auto_accept.membership.time") as cache_clock:
             cache_clock.monotonic.return_value = 100
-            clock.monotonic.return_value = 400
+            clock.monotonic.return_value = 1000
             async def delayed_dispatch(*args):
                 await write_guard.get()()
                 self.fail("expired decision reached dispatch")

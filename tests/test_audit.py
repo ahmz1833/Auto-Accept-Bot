@@ -18,17 +18,18 @@ class AuditTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config.decode(b"[policy]\nchats=[-30]")
         gate = Gate(MemoryStore(), lambda: cfg, Mock())
         api = AsyncMock()
-        api.member.return_value = False
+        api.roster.return_value = frozenset()
         stream = io.StringIO()
         cache = MembershipCache()
         with redirect_stdout(stream), context(chat_id=-30):
             with self.assertRaises(errors.UserNotParticipantError):
                 await gate.call(False, AsyncMock(side_effect=errors.UserNotParticipantError(None)),
                                 "GetParticipantRequest")
-            await cache.lookup(api, "v1", cfg, -31, 42, 42)
-            await cache.lookup(api, "v1", cfg, -31, 42, 42)
+            await cache.lookup(api, "v1", cfg, -31, 42)
+            await cache.lookup(api, "v1", cfg, -31, 42)
         records = [json.loads(line) for line in stream.getvalue().splitlines()]
-        self.assertEqual([r["event"] for r in records], ["reference_membership"] * 2)
+        self.assertEqual([r["event"] for r in records], ["reference_roster_refreshing", "reference_roster_loaded", "reference_membership", "reference_membership"])
+        records = records[2:]
         self.assertEqual([r["source"] for r in records], ["telegram", "cache"])
         self.assertIn("User 42 is absent from reference group -31", records[0]["message"])
         self.assertEqual(records[0]["chat_id"], -30)

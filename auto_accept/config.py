@@ -19,9 +19,8 @@ class Config:
     resume_token: str
     policy_refresh: int
     policy_ttl: int
-    member_positive_ttl: int
-    member_negative_ttl: int
-    member_cache_size: int
+    roster_ttl: int
+    roster_retry: int
     max_scan_seconds: int
 
     @classmethod
@@ -33,6 +32,7 @@ class Config:
             "dry_run", "scan_seconds", "receipt_chat", "rpc_spacing_seconds", "writes_per_hour",
             "resume_token", "policy_refresh_seconds", "policy_ttl_seconds", "scan_max_seconds",
             "read_spacing_seconds", "write_spacing_seconds", "reads_per_minute",
+            "reference_roster_ttl_seconds", "reference_roster_retry_seconds",
             "membership_positive_ttl_seconds", "membership_negative_ttl_seconds", "membership_cache_size",
         })
         dry_run = worker.get("dry_run", True)
@@ -61,11 +61,12 @@ class Config:
             raise ConfigError("resume_token must be a string")
         refresh = setting("policy_refresh_seconds", 300, 30, 86400)
         ttl = setting("policy_ttl_seconds", max(600, 2 * refresh), refresh + 1, 172800)
-        positive = setting("membership_positive_ttl_seconds", 300, 0, 86400)
-        negative = setting("membership_negative_ttl_seconds", 60, 0, 86400)
-        size = setting("membership_cache_size", 4096, 1, 100000)
+        # Policies written for the per-user cache can be loaded during a rolling upgrade.
+        # Their size and per-answer lifetimes do not describe a complete roster.
+        roster_ttl = setting("reference_roster_ttl_seconds", 900, 1, 86400)
+        retry = setting("reference_roster_retry_seconds", 300, 1, 86400)
         return cls(policy, dry_run, interval, receipt, read_spacing, write_spacing, reads, shared,
-                   writes, token, refresh, ttl, positive, negative, size, maximum)
+                   writes, token, refresh, ttl, roster_ttl, retry, maximum)
 
     @classmethod
     def load(cls, path):

@@ -1,8 +1,9 @@
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from auto_accept.config import Config
 from auto_accept.rate import PolicyChanged, write_guard
+from auto_accept.telegram import SourceError
 from auto_accept.worker import Worker, digest, fresh
 from test_safety import MemoryStore
 
@@ -14,6 +15,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     b'[policy.whitelist]\nids=[21,22]\n'
                     b'[policy.blacklist]\nmessages=["https://t.me/c/7/3"]')
         self.api = AsyncMock()
+        self.api.roster.return_value = frozenset()
         self.api.chat.side_effect = lambda i: i
         self.queue = {21}
         self.api.list_message.side_effect = lambda m: set(self.queue)
@@ -98,3 +100,21 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.api.approve.assert_not_awaited()
         self.api.client.assert_not_awaited()
         self.assertEqual(self.kube.data["state"]["jobs"], {})
+
+    async def test_unavailable_reference_still_allows_other_rules(self):
+        self.raw = self.raw.replace(b"references=[-18]", b"references=[-18,-19]")
+        self.queue.clear()
+        self.api.roster.side_effect = [SourceError("member list hidden"), frozenset([40])]
+        async def pending(peer):
+            for uid in [40, 41, 22]:
+                yield uid, uid
+        self.api.pending = pending
+        await self.worker.control(self.lease)
+        with patch("auto_accept.worker.emit") as log:
+            await self.worker.scan(self.lease, 0)
+        self.assertEqual(self.api.approve.await_args_list, [call(-16, 40), call(-16, 22)])
+        self.assertEqual(self.api.roster.await_count, 2)
+        self.api.member.assert_not_awaited()
+        pending_log = next(c for c in log.call_args_list if c.args[0] == "request_pending")
+        self.assertEqual(pending_log.kwargs["reason"], "reference_roster_unavailable")
+        self.assertEqual(pending_log.kwargs["unavailable_reference_chats"], [-18])
