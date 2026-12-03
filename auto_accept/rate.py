@@ -168,8 +168,10 @@ class Gate:
                     raise AccountPaused
                 state.pop("inflight")
                 state["last"] = time.time()
-                if write:
+                if write and dispatched:
                     state["writes"][-1] = state["last"]
+                elif write:
+                    state["writes"].pop()  # The final policy or TTL guard stopped dispatch.
                 if signal == "uncertain_write":
                     state["writes_paused_until"] = time.time() + 3600
                 elif signal == "manual":

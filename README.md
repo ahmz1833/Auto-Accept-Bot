@@ -47,6 +47,11 @@ Set `policy` in the Helm values to a TOML string. The worker reads the projected
 [worker]
 dry_run = true
 scan_seconds = 300
+policy_refresh_seconds = 300
+policy_ttl_seconds = 600
+membership_positive_ttl_seconds = 300
+membership_negative_ttl_seconds = 60
+membership_cache_size = 4096
 rpc_spacing_seconds = 10
 writes_per_hour = 10
 receipt_chat = -1000000000003
@@ -65,7 +70,9 @@ ids = []
 messages = [{ chat_id = -1000000000003, message_id = 5 }]
 ```
 
-Folder numbers select Telegram folder IDs. Strings select exact titles. Overlapping targets are deduplicated. Each list merges all inline IDs and configured messages. Message links can also use a public username. Use a private control chat and stable numeric message references for moderation policy. Put one positive numeric user ID on each line. Blank lines, comment lines starting with `#`, and the legacy sentinel `1` are ignored. A typo, ambiguous folder, unavailable list message or empty target set pauses moderation. Readiness recovers after a successful refresh. Source edits on Telegram are polled at the scan interval, subject to the shared rate budget.
+Folder numbers select Telegram folder IDs. Strings select exact titles. Overlapping targets are deduplicated. Each list merges all inline IDs and configured messages. Message links can also use a public username. Use a private control chat and stable numeric message references for moderation policy. Put one positive numeric user ID on each line. Blank lines, comment lines starting with `#`, and the legacy sentinel `1` are ignored. A typo, ambiguous folder, unavailable list message or empty target set pauses moderation. Readiness recovers after a successful refresh. The worker refreshes Telegram list messages and folders every `policy_refresh_seconds` (default 300). A snapshot expires `policy_ttl_seconds` after the refresh started (default 600). Refresh failures pause moderation immediately. The TTL must exceed the refresh interval. Changes to the policy ConfigMap invalidate the previous generation.
+
+Reference membership answers are cached per pod, group and user, up to `membership_cache_size` entries (default 4096, least recently used first for eviction). Confirmed presence can authorize requests for `membership_positive_ttl_seconds` (default 300), including after someone leaves the group. Confirmed absence lasts `membership_negative_ttl_seconds` (default 60). A zero TTL disables reuse of that result. Telegram errors are retried and never cached. Policy edits, changed folder or list contents, and recovery from a blocked refresh invalidate the membership cache. Moderation rechecks policy generation and any positive cache expiry before dispatch. Removal checks always use current membership.
 
 The blacklist is a **one-shot removal queue**. A pending entry prevents approval across all targets, including for otherwise eligible users. The worker checks each current target, records success or confirmed absence and posts a completion receipt in the configured control chat. In supergroups and channels it uses a two-minute expiring removal, with a three-minute buffer before acknowledging. A missing access hash or insufficient permissions keeps the job pending. Workers use folder peers and Telegram’s entity cache first, then page visible dialogs only as far as a configured chat lookup requires. They do not enumerate group rosters to discover unknown IDs.
 

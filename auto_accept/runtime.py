@@ -89,7 +89,7 @@ async def active(kube, lease, spec, index, status):
                     cfg, rev = settings()
                     state = await kube.cached_state()
                     budget = await kube.cached_state("budget")
-                    status[0] = (fresh(state, rev, cfg.scan_seconds) and worker.control_ok and worker.shard_ok
+                    status[0] = (fresh(state, rev, cfg.policy_ttl) and worker.control_ok and worker.shard_ok
                                  and not budget.get("hold") and budget.get("until", 0) <= time.time())
                 except Exception:
                     status[0] = False

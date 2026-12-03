@@ -80,3 +80,12 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api.chat(-20)).chat_id, 20)
         self.assertEqual(visited, [10, 20])
         self.client.iter_dialogs.assert_called_once()
+
+    async def test_numeric_folder_title_and_id_are_distinct(self):
+        peer = types.InputPeerChat(42)
+        folder = types.DialogFilter(3, types.TextWithEntities("12345", []), [], [peer], [])
+        self.client.return_value = SimpleNamespace(filters=[folder])
+        self.assertEqual(await self.api.folder("12345"), {-42: peer})
+        self.assertEqual(await self.api.folder(3), {-42: peer})
+        with self.assertRaises(SourceError):
+            await self.api.folder(12345)

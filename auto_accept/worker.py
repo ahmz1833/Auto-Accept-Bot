@@ -9,6 +9,8 @@ import time
 from telethon import errors, functions
 
 from .audit import emit
+from .membership import MembershipCache
+from .telegram import SourceError
 from .rate import PolicyChanged, WriteBudgetReached, write_guard
 
 
@@ -16,12 +18,12 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def fresh(state, revision, interval):
+def fresh(state, revision, ttl):
     return (state.get("config") == revision and not state.get("blocked", True)
-            and time.time() - state.get("checked", 0) < interval + 180)
+            and 0 <= time.time() - state.get("checked", 0) < ttl)
 
 
-def merge_snapshot(state, revision, targets, allowed, queued, live):
+def merge_snapshot(state, revision, targets, allowed, queued, live, checked):
     material = [revision, sorted(targets), sorted(allowed), sorted(queued)]
     version = digest(json.dumps(material).encode())
     jobs = state.setdefault("jobs", {})
@@ -36,7 +38,7 @@ def merge_snapshot(state, revision, targets, allowed, queued, live):
         state["version"] = secrets.token_hex(16)
     state["signature"] = version
     state.update(config=revision, targets=sorted(targets), allowed=sorted(allowed),
-                 queued=sorted(queued), checked=time.time(), blocked=False)
+                 queued=sorted(queued), checked=checked, blocked=False)
     return True
 
 
@@ -45,13 +47,14 @@ class Worker:
         self.kube, self.api, self.settings = kube, api, settings
         self.slot_lease, self.index, self.shards = slot_lease, index, shards
         self.control_ok = self.shard_ok = True
+        self.members = MembershipCache()
 
     async def guard(self, version, lease):
         cfg, rev = self.settings()
         state = await self.kube.state()
         canonical = await self.kube.request("cm", "config")
         current_revision = digest(canonical["data"]["policy.toml"].encode())
-        if (current_revision != rev or not fresh(state, rev, cfg.scan_seconds)
+        if (current_revision != rev or not fresh(state, rev, cfg.policy_ttl)
                 or state["version"] != version):
             raise PolicyChanged
         self.slot_lease.check()
@@ -61,8 +64,9 @@ class Worker:
         cfg, rev = self.settings()
         state = await self.kube.state()
         if (state.get("config") != rev or state.get("blocked", True)
-                or time.time() - state.get("checked", 0) >= cfg.scan_seconds):
+                or time.time() - state.get("checked", 0) >= cfg.policy_refresh):
             try:
+                checked = time.time()
                 targets = await cfg.policy.targets(self.api)
                 allowed = await cfg.policy.whitelist.read(self.api)
                 queued = await cfg.policy.blacklist.read(self.api)
@@ -74,9 +78,11 @@ class Worker:
                 if self.settings()[1] != rev or digest(canonical["data"]["policy.toml"].encode()) != rev:
                     raise PolicyChanged
                 lease.check()
+                if time.time() - checked >= cfg.policy_ttl:
+                    raise PolicyChanged
                 previous = state.get("version")
                 state = await self.kube.change(lambda s: merge_snapshot(
-                    s, rev, targets, allowed, queued, not cfg.dry_run))
+                    s, rev, targets, allowed, queued, not cfg.dry_run, checked))
                 if state["version"] != previous:
                     emit("policy_loaded", targets=len(targets), dry_run=cfg.dry_run)
             except BaseException:
@@ -161,16 +167,27 @@ class Worker:
         async for uid, user in self.api.pending(peer):
             if uid in active:
                 continue
+            expires = None
             reason = "whitelist" if uid in allowed else None
             if not reason:
                 for group in cfg.policy.references:
-                    if await self.api.member(await self.api.chat(group), user):
+                    membership = await self.members.lookup(self.api, version, cfg, group, uid, user)
+                    if membership.present:
+                        expires = membership.expires
                         reason = "reference"
                         break
             if reason:
                 emit("approve_intent", chat_id=chat, user_id=uid, reason=reason, dry_run=cfg.dry_run)
                 if not cfg.dry_run:
-                    await self.api.approve(peer, user)
+                    async def guard_approval():
+                        await self.guard(version, lease)
+                        if expires is not None and time.monotonic() >= expires:
+                            raise PolicyChanged
+                    guard_token = write_guard.set(guard_approval)
+                    try:
+                        await self.api.approve(peer, user)
+                    finally:
+                        write_guard.reset(guard_token)
                     emit("approved", chat_id=chat, user_id=uid)
 
     @staticmethod
@@ -183,7 +200,7 @@ class Worker:
     async def scan(self, lease, shard):
         cfg, rev = self.settings()
         state = await self.kube.state()
-        if not fresh(state, rev, cfg.scan_seconds):
+        if not fresh(state, rev, cfg.policy_ttl):
             return
         version = state["version"]
         token = write_guard.set(lambda: self.guard(version, lease))
@@ -216,8 +233,8 @@ class Worker:
                 state = await self.kube.cached_state()
                 if controller:
                     # Readers recheck due work after acquiring the control lease.
-                    due = (not fresh(state, rev, cfg.scan_seconds)
-                           or time.time() - state.get("checked", 0) >= cfg.scan_seconds
+                    due = (not fresh(state, rev, cfg.policy_ttl)
+                           or time.time() - state.get("checked", 0) >= cfg.policy_refresh
                            or (not cfg.dry_run and any(
                                not j["acked"] and bool(state.get("targets"))
                                and set(state["targets"]) <= set(j["done"])
@@ -229,7 +246,7 @@ class Worker:
                             async with lease.held():
                                 await self.control(lease)
                     self.control_ok = True
-                elif fresh(state, rev, cfg.scan_seconds):
+                elif fresh(state, rev, cfg.policy_ttl):
                     due = {abs(chat) % self.shards for chat in state["targets"]
                            if time.time() - state.get("progress", {}).get(str(chat), 0) >= cfg.scan_seconds}
                     self.shard_ok = True
@@ -243,6 +260,7 @@ class Worker:
                     self.control_ok = False
                 else:
                     self.shard_ok = False
-                emit("cycle_paused", component="policy" if controller else "moderation", error=type(exc).__name__)
+                emit("cycle_paused", component="policy" if controller else "moderation",
+                     error=type(exc).__name__, reason=str(exc) if isinstance(exc, SourceError) else None)
                 await asyncio.sleep(30 if isinstance(exc, WriteBudgetReached) else 10)
             await asyncio.sleep(3)
