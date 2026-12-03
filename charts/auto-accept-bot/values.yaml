@@ -16,6 +16,7 @@ resources:
 policy: |
   [worker]
   dry_run = true
+  scan_concurrency = 1
   scan_seconds = 300
   scan_max_seconds = 600
   policy_refresh_seconds = 300

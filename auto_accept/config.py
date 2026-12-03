@@ -23,6 +23,7 @@ class Config:
     roster_ttl: int
     roster_retry: int
     max_scan_seconds: int
+    scan_concurrency: int
 
     @classmethod
     def decode(cls, raw):
@@ -30,7 +31,7 @@ class Config:
             raise ConfigError("config too large")
         data = table(tomllib.loads(raw.decode("utf-8")), {"worker", "policy"})
         worker = table(data.get("worker", {}), {
-            "dry_run", "scan_seconds", "receipt_chat", "rpc_spacing_seconds", "writes_per_hour",
+            "dry_run", "scan_seconds", "scan_concurrency", "receipt_chat", "rpc_spacing_seconds", "writes_per_hour",
             "resume_token", "policy_refresh_seconds", "policy_ttl_seconds", "scan_max_seconds",
             "read_spacing_seconds", "write_spacing_seconds", "reads_per_minute", "uncertain_write_cooldown_seconds",
             "reference_roster_ttl_seconds", "reference_roster_retry_seconds",
@@ -45,6 +46,7 @@ class Config:
                 raise ConfigError(f"{name} must be an integer from {low} through {high}")
             return value
 
+        concurrency = setting("scan_concurrency", 1, 1, 16)
         interval = setting("scan_seconds", 300, 30, 86400)
         receipt = chat_id(worker["receipt_chat"]) if "receipt_chat" in worker else None
         policy = Policy.parse(data.get("policy", {}))
@@ -68,7 +70,7 @@ class Config:
         roster_ttl = setting("reference_roster_ttl_seconds", 900, 1, 86400)
         retry = setting("reference_roster_retry_seconds", 300, 1, 86400)
         return cls(policy, dry_run, interval, receipt, read_spacing, write_spacing, reads, shared,
-                   writes, cooldown, token, refresh, ttl, roster_ttl, retry, maximum)
+                   writes, cooldown, token, refresh, ttl, roster_ttl, retry, maximum, concurrency)
 
     @classmethod
     def load(cls, path):

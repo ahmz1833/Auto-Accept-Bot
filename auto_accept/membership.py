@@ -1,7 +1,7 @@
 """Keep complete Telegram reference rosters in worker memory for one policy generation."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 
 from telethon import errors
@@ -23,25 +23,37 @@ class Membership:
     expires: float
 
 
+@dataclass
+class GroupCache:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    roster: Roster | None = None
+    retry_after: float = 0
+
+
 class MembershipCache:
     def __init__(self):
         self.generation = None
-        self.rosters = {}
-        self.retry_after = {}
+        self.groups = {}
 
     async def lookup(self, api, generation, cfg, group, uid):
-        # Each worker runs a single shard scan at a time.
         if generation != self.generation:
-            self.rosters.clear()
-            self.retry_after.clear()
+            self.groups.clear()
             self.generation = generation
+        entry = self.groups.get(group)
+        if entry is None:
+            entry = self.groups[group] = GroupCache()
+        # Older in-flight lookups retain their own entry after a policy edit.
+        async with entry.lock:
+            return await self.lookup_group(api, cfg, group, uid, entry)
+
+    async def lookup_group(self, api, cfg, group, uid, entry):
         now = time.monotonic()
-        if now < self.retry_after.get(group, 0):
+        if now < entry.retry_after:
             return None
-        roster = self.rosters.get(group)
+        roster = entry.roster
         source = "cache"
         if roster is None or now >= roster.expires:
-            self.rosters.pop(group, None)
+            entry.roster = None
             with context(reference_chat_id=group, operation="refresh_reference_roster"):
                 emit("reference_roster_refreshing", f"Reading the complete member list for reference group {group}.")
                 try:
@@ -53,7 +65,7 @@ class MembershipCache:
                 except (ValueError, errors.RPCError, TimeoutError) as exc:
                     if restriction(exc):
                         raise
-                    self.retry_after[group] = time.monotonic() + cfg.roster_retry
+                    entry.retry_after = time.monotonic() + cfg.roster_retry
                     detail = str(exc) if isinstance(exc, SourceError) else explain(exc)
                     emit("reference_roster_unavailable",
                          f"Could not verify the complete member list for reference group {group}. {detail}. "
@@ -61,8 +73,8 @@ class MembershipCache:
                          level="warning", retry_seconds=cfg.roster_retry, **failure(exc))
                     return None
                 roster = Roster(members, deadline)
-                self.rosters[group] = roster
-                self.retry_after.pop(group, None)
+                entry.roster = roster
+                entry.retry_after = 0
                 source = "telegram"
                 emit("reference_roster_loaded", f"Cached all {len(members)} members of reference group {group}.",
                      members=len(members), ttl_seconds=cfg.roster_ttl,

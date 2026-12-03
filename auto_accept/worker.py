@@ -111,7 +111,7 @@ class Worker:
                      read_spacing_seconds=cfg.read_spacing, write_spacing_seconds=cfg.write_spacing,
                      reads_per_minute=cfg.reads_per_minute, writes_per_hour=cfg.writes_per_hour,
                      uncertain_write_cooldown_seconds=cfg.uncertain_write_cooldown,
-                     scan_seconds=cfg.scan_seconds, scan_max_seconds=cfg.max_scan_seconds,
+                     scan_seconds=cfg.scan_seconds, scan_max_seconds=cfg.max_scan_seconds, scan_concurrency=cfg.scan_concurrency,
                      policy_generation=state["version"], refresh_seconds=cfg.policy_refresh,
                      snapshot_expires_at=checked + cfg.policy_ttl)
             except BaseException:
@@ -307,6 +307,34 @@ class Worker:
         finally:
             write_guard.reset(token)
 
+    async def scan_due(self, due, concurrency):
+        # Claim a lease only when a scan slot is free. Each shard owns disjoint chats.
+        pending = iter(sorted(due, key=lambda shard: (shard - self.index) % self.shards))
+        failures = []
+
+        async def scan_next():
+            for shard in pending:
+                if failures:
+                    return
+                try:
+                    lease = await self.kube.acquire(f"shard-{shard}")
+                    if lease:
+                        async with lease.held():
+                            await self.scan(lease, shard)
+                except asyncio.CancelledError:
+                    self.shard_ok = False
+                    raise
+                except Exception as exc:
+                    # Let other in-flight scans finish, including their Telegram writes.
+                    failures.append(exc)
+                    return
+
+        async with asyncio.TaskGroup() as tasks:
+            for _ in range(min(concurrency, len(due))):
+                tasks.create_task(scan_next())
+        if failures:
+            raise failures[0]
+
     async def loop(self, controller):
         while True:
             try:
@@ -331,11 +359,7 @@ class Worker:
                     due = {abs(chat) % self.shards for chat in state["targets"]
                            if time.time() >= due_at(state, chat, cfg.scan_seconds)}
                     self.shard_ok = True
-                    for shard in sorted(due, key=lambda i: (i - self.index) % self.shards):
-                        lease = await self.kube.acquire(f"shard-{shard}")
-                        if lease:
-                            async with lease.held():
-                                await self.scan(lease, shard)
+                    await self.scan_due(due, cfg.scan_concurrency)
             except Exception as exc:
                 if controller:
                     self.control_ok = False

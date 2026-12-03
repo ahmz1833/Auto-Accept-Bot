@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -104,3 +105,20 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             self.api.approve.side_effect = delayed_dispatch
             with self.assertRaises(PolicyChanged):
                 await worker.scan_chat(state, cfg, -12, Mock())
+
+    async def test_parallel_lookups_share_one_refresh(self):
+        busy = asyncio.Event()
+        release = asyncio.Event()
+        async def roster(_):
+            busy.set()
+            await release.wait()
+            return frozenset([2, 3])
+        self.api.roster.side_effect = roster
+        first = asyncio.create_task(self.lookup(2))
+        await busy.wait()
+        second = asyncio.create_task(self.lookup(3))
+        await asyncio.sleep(0)
+        release.set()
+        answers = await asyncio.gather(first, second)
+        self.assertTrue(all(m.present for m in answers))
+        self.assertEqual(self.api.roster.await_count, 1)

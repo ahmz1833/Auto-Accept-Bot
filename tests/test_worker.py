@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -118,3 +120,62 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         pending_log = next(c for c in log.call_args_list if c.args[0] == "request_pending")
         self.assertEqual(pending_log.kwargs["reason"], "reference_roster_unavailable")
         self.assertEqual(pending_log.kwargs["unavailable_reference_chats"], [-18])
+
+    async def test_four_shards_overlap_and_each_shard_is_scanned_once(self):
+        entered = []
+        active = peak = 0
+        four = asyncio.Event()
+        release = asyncio.Event()
+
+        @asynccontextmanager
+        async def held():
+            yield
+
+        lease = Mock(held=held)
+        self.kube.acquire = AsyncMock(return_value=lease)
+
+        async def scan(_, shard):
+            nonlocal active, peak
+            entered.append(shard)
+            active += 1
+            peak = max(active, peak)
+            if active == 4:
+                four.set()
+            try:
+                await release.wait()
+            finally:
+                active -= 1
+
+        self.worker.scan = scan
+        task = asyncio.create_task(self.worker.scan_due(set(range(8)), 4))
+        try:
+            await asyncio.wait_for(four.wait(), 1)
+            self.assertEqual(len(entered), 4)
+        finally:
+            release.set()
+            await task
+        self.assertEqual(sorted(entered), list(range(8)))
+        self.assertEqual(peak, 4)
+
+    async def test_scan_failure_does_not_cancel_another_shards_write(self):
+        writing = asyncio.Event()
+        completed = []
+
+        @asynccontextmanager
+        async def held():
+            yield
+
+        self.kube.acquire = AsyncMock(return_value=Mock(held=held))
+
+        async def scan(_, shard):
+            if shard == 0:
+                await writing.wait()
+                raise ValueError("one shard failed")
+            writing.set()
+            await asyncio.sleep(0)
+            completed.append(shard)
+
+        self.worker.scan = scan
+        with self.assertRaises(ValueError):
+            await self.worker.scan_due({0, 1, 2}, 2)
+        self.assertEqual(completed, [1])
