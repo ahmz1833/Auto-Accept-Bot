@@ -103,6 +103,13 @@ async def active(kube, lease, spec, index, status):
         await client.disconnect()
 
 
+async def standby_ready(kube, cfg, rev):
+    state = await kube.cached_state()
+    budget = await kube.cached_state("budget")
+    return (fresh(state, rev, cfg.policy_ttl) and not budget.get("hold")
+            and budget.get("until", 0) <= time.time())
+
+
 async def run():
     os.umask(0o077)
     health.directory().mkdir(exist_ok=True)
@@ -123,19 +130,26 @@ async def run():
     try:
         while True:
             try:
-                settings()
+                cfg, rev = settings()
                 for index, spec in enumerate(credentials()):
                     lease = await kube.acquire("session-" + spec[0])
                     if lease:
+                        status[0] = False
                         waiting_for_slot = False
                         async with lease.held():
                             await active(kube, lease, spec, index, status)
                         break
                 else:
-                    if not waiting_for_slot:
-                        emit("waiting_for_session_slot", "All session slots are held. Retrying in 15 seconds while the previous lease expires or is released.", retry_seconds=15)
+                    ready = await standby_ready(kube, cfg, rev)
+                    if not waiting_for_slot or status[0] != ready:
+                        if ready:
+                            emit("worker_standby", "The active worker owns the Telegram session. This pod is ready for failover and checks the session lease every 15 seconds.", role="standby")
+                        else:
+                            emit("waiting_for_session_slot", "Waiting for a session lease and a healthy shared policy. Checking again in 15 seconds.", role="standby")
                     waiting_for_slot = True
+                    status[0] = ready
             except Exception as exc:
+                status[0] = False
                 emit("worker_waiting", f"Worker initialization paused. {explain(exc)} Retrying in 15 seconds.", level="warning", retry_seconds=15, **failure(exc))
             await asyncio.sleep(15)
     finally:
