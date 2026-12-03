@@ -74,8 +74,11 @@ class Worker:
                 if self.settings()[1] != rev or digest(canonical["data"]["policy.toml"].encode()) != rev:
                     raise PolicyChanged
                 lease.check()
+                previous = state.get("version")
                 state = await self.kube.change(lambda s: merge_snapshot(
                     s, rev, targets, allowed, queued, not cfg.dry_run))
+                if state["version"] != previous:
+                    emit("policy_loaded", targets=len(targets), dry_run=cfg.dry_run)
             except BaseException:
                 if not asyncio.current_task().cancelling():
                     await self.kube.change(lambda s: self.block(s))
@@ -92,7 +95,7 @@ class Worker:
                 await self.guard(version, lease)
                 try:
                     await self.api.client(functions.messages.SendMessageRequest(
-                        cfg.receipt_chat, f"Removal complete for user {uid} in all watched chats.",
+                        await self.api.chat(cfg.receipt_chat), f"Removal complete for user {uid} in all watched chats.",
                         random_id=job["id"], silent=True))
                 except errors.RandomIdDuplicateError:
                     pass

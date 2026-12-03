@@ -1,8 +1,12 @@
 """Telethon operations. Policy, scheduling and persistence live outside this module."""
 
+import asyncio
 from datetime import timedelta
+import time
 
 from telethon import errors, functions, types, utils
+
+from .audit import emit
 
 
 class SourceError(ValueError):
@@ -29,11 +33,25 @@ class Telegram:
     def __init__(self, client, self_id):
         self.client = client
         self.self_id = self_id
+        self.chats = {}
+        self.lookup_lock = asyncio.Lock()
+        self.dialogs = None
+        self.exhausted_until = 0
+        self.seen_folders = False
+
+    async def filters(self):
+        result = await self.client(functions.messages.GetDialogFiltersRequest())
+        for folder in result.filters:
+            for field in ("include_peers", "pinned_peers", "exclude_peers"):
+                for peer in getattr(folder, field, ()):
+                    if isinstance(peer, (types.InputPeerChannel, types.InputPeerChat)):
+                        self.chats[utils.get_peer_id(peer)] = peer
+        self.seen_folders = True
+        return result.filters
 
     async def folder(self, selector):
-        result = await self.client(functions.messages.GetDialogFiltersRequest())
         matches = []
-        for folder in result.filters:
+        for folder in await self.filters():
             if isinstance(folder, (types.DialogFilter, types.DialogFilterChatlist)):
                 title = getattr(folder.title, "text", folder.title)
                 if selector == (folder.id if type(selector) is int else title):
@@ -50,13 +68,43 @@ class Telegram:
         }
 
     async def chat(self, chat_id):
-        peer = await self.client.get_input_entity(chat_id)
-        if not isinstance(peer, (types.InputPeerChannel, types.InputPeerChat)):
-            raise SourceError("configured peer is not a group or channel")
-        return peer
+        async with self.lookup_lock:
+            if chat_id not in self.chats:
+                try:
+                    peer = await self.client.get_input_entity(chat_id)
+                except ValueError:
+                    if not self.seen_folders:
+                        await self.filters()
+                    if chat_id not in self.chats:
+                        await self.find_dialog(chat_id)
+                else:
+                    if not isinstance(peer, (types.InputPeerChannel, types.InputPeerChat)):
+                        raise SourceError("configured peer is not a group or channel")
+                    self.chats[chat_id] = peer
+            return self.chats[chat_id]
+
+    async def find_dialog(self, chat_id):
+        # Keep the page cursor through transient failures. Only page as far as
+        # this particular lookup needs, after cheaper folder and session lookups.
+        if time.monotonic() < self.exhausted_until:
+            raise SourceError("configured chat unavailable")
+        if self.dialogs is None:
+            self.dialogs = aiter(self.client.iter_dialogs())
+            emit("dialog_lookup_started", chat_id=chat_id)
+        while chat_id not in self.chats:
+            try:
+                dialog = await anext(self.dialogs)
+            except StopAsyncIteration:
+                self.dialogs = None
+                self.exhausted_until = time.monotonic() + 300
+                raise SourceError("configured chat unavailable") from None
+            if isinstance(dialog.input_entity, (types.InputPeerChannel, types.InputPeerChat)):
+                self.chats[dialog.id] = dialog.input_entity
 
     async def list_message(self, source):
         chat, message_id = source
+        if type(chat) is int:
+            chat = await self.chat(chat)
         msg = await self.client.get_messages(chat, ids=message_id)
         if msg is None or getattr(msg, "message", None) is None:
             raise SourceError("list message unavailable")

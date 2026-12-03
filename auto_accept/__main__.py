@@ -80,10 +80,6 @@ async def active(kube, lease, spec, index, status):
             return True
         await kube.change(same_account, "budget")
         api = Telegram(client, me.id)
-        # A StringSession has no entity cache. Populate chat access hashes with
-        # paced dialog pages. Never crawl group member directories.
-        async for _ in client.iter_dialogs():
-            pass
         worker = Worker(kube, api, settings, lease, index, int(os.environ["SHARDS"]))
         emit("worker_active", slot=slot)
         tasks = [asyncio.create_task(worker.loop(role)) for role in (True, False)]

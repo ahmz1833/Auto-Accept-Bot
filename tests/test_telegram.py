@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from telethon import errors, types
 
@@ -56,3 +56,27 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SourceError):
             await self.api.kick(types.InputPeerChat(20), 80)
         self.client.assert_not_awaited()
+
+    async def test_folder_hash_avoids_full_dialog_scan(self):
+        peer = types.InputPeerChannel(20, 45)
+        folder = types.DialogFilter(3, types.TextWithEntities("targets", []), [peer], [], [])
+        self.client.return_value = SimpleNamespace(filters=[folder])
+        await self.api.folder("targets")
+        self.assertEqual(await self.api.chat(-1000000000020), peer)
+        self.client.get_input_entity.assert_not_awaited()
+        self.client.iter_dialogs.assert_not_called()
+
+    async def test_dialog_lookup_stops_early_and_resumes_cursor(self):
+        visited = []
+        async def dialogs():
+            for i in (10, 20, 30):
+                visited.append(i)
+                yield SimpleNamespace(id=-i, input_entity=types.InputPeerChat(i))
+        self.client.get_input_entity.side_effect = ValueError("cold")
+        self.client.return_value = SimpleNamespace(filters=[])
+        self.client.iter_dialogs = Mock(side_effect=dialogs)
+        self.assertEqual((await self.api.chat(-10)).chat_id, 10)
+        self.assertEqual(visited, [10])
+        self.assertEqual((await self.api.chat(-20)).chat_id, 20)
+        self.assertEqual(visited, [10, 20])
+        self.client.iter_dialogs.assert_called_once()
