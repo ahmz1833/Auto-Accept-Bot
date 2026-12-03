@@ -16,6 +16,7 @@ class Config:
     reads_per_minute: int
     shared_spacing: bool
     writes_per_hour: int
+    uncertain_write_cooldown: int
     resume_token: str
     policy_refresh: int
     policy_ttl: int
@@ -31,7 +32,7 @@ class Config:
         worker = table(data.get("worker", {}), {
             "dry_run", "scan_seconds", "receipt_chat", "rpc_spacing_seconds", "writes_per_hour",
             "resume_token", "policy_refresh_seconds", "policy_ttl_seconds", "scan_max_seconds",
-            "read_spacing_seconds", "write_spacing_seconds", "reads_per_minute",
+            "read_spacing_seconds", "write_spacing_seconds", "reads_per_minute", "uncertain_write_cooldown_seconds",
             "reference_roster_ttl_seconds", "reference_roster_retry_seconds",
             "membership_positive_ttl_seconds", "membership_negative_ttl_seconds", "membership_cache_size",
         })
@@ -52,9 +53,10 @@ class Config:
         legacy = setting("rpc_spacing_seconds", 10, 1, 3600)
         shared = "read_spacing_seconds" not in worker and "write_spacing_seconds" not in worker
         read_spacing = setting("read_spacing_seconds", legacy, 0, 3600)
-        write_spacing = setting("write_spacing_seconds", legacy, 1, 3600)
+        write_spacing = setting("write_spacing_seconds", legacy, 0, 3600)
         reads = setting("reads_per_minute", 60, 1, 3600)
         writes = setting("writes_per_hour", 10, 1, 86400)
+        cooldown = setting("uncertain_write_cooldown_seconds", 300, 1, 86400)
         maximum = setting("scan_max_seconds", max(interval, 600), interval, 86400)
         token = worker.get("resume_token", "")
         if not isinstance(token, str):
@@ -66,7 +68,7 @@ class Config:
         roster_ttl = setting("reference_roster_ttl_seconds", 900, 1, 86400)
         retry = setting("reference_roster_retry_seconds", 300, 1, 86400)
         return cls(policy, dry_run, interval, receipt, read_spacing, write_spacing, reads, shared,
-                   writes, token, refresh, ttl, roster_ttl, retry, maximum)
+                   writes, cooldown, token, refresh, ttl, roster_ttl, retry, maximum)
 
     @classmethod
     def load(cls, path):

@@ -24,9 +24,10 @@ def context(**fields):
 
 def explain(exc):
     name = type(exc).__name__
+    if type(exc).__module__ == "auto_accept.rate" and name == "WriteBudgetReached":
+        return str(exc)
     descriptions = {
         "AccountPaused": "The shared Telegram account guard is paused.",
-        "WriteBudgetReached": "The account has reached its rolling write limit or a write cooldown.",
         "PolicyChanged": "The policy changed or the cached decision expired before dispatch.",
         "ChatAdminRequiredError": "Telegram requires administrator permissions for this chat operation.",
         "UserNotParticipantError": "Telegram confirmed that the user is absent from the group.",
@@ -66,7 +67,10 @@ def failure(exc):
         chain.append(entry)
         cause = current.__cause__ or getattr(current, "reason", None)
         current = cause if isinstance(cause, BaseException) else current.__context__
-    return {"error": type(exc).__name__, "exception_chain": chain}
+    result = {"error": type(exc).__name__, "exception_chain": chain}
+    if type(exc).__module__ == "auto_accept.rate" and type(exc).__name__ == "WriteBudgetReached":
+        result.update(exc.details)
+    return result
 
 
 def emit(event, message, *, level="info", **fields):

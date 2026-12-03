@@ -110,6 +110,7 @@ class Worker:
                      reference_roster_retry_seconds=cfg.roster_retry, dry_run=cfg.dry_run,
                      read_spacing_seconds=cfg.read_spacing, write_spacing_seconds=cfg.write_spacing,
                      reads_per_minute=cfg.reads_per_minute, writes_per_hour=cfg.writes_per_hour,
+                     uncertain_write_cooldown_seconds=cfg.uncertain_write_cooldown,
                      scan_seconds=cfg.scan_seconds, scan_max_seconds=cfg.max_scan_seconds,
                      policy_generation=state["version"], refresh_seconds=cfg.policy_refresh,
                      snapshot_expires_at=checked + cfg.policy_ttl)
@@ -195,7 +196,7 @@ class Worker:
                     with context(user_id=uid, operation="remove_user"):
                         await self.api.kick(peer, uid)
                 except WriteBudgetReached as exc:
-                    emit("removal_deferred", f"Removal of user {uid} from chat {chat} is still queued. The write budget is unavailable; read checks continue.",
+                    emit("removal_deferred", f"Removal of user {uid} from chat {chat} is still queued. {exc} Read checks continue.",
                          chat_id=chat, user_id=uid, **failure(exc))
                     continue
                 finally:
@@ -243,7 +244,7 @@ class Worker:
                         with context(user_id=uid, operation="approve_request"):
                             approved = await self.api.approve(peer, user)
                     except WriteBudgetReached as exc:
-                        emit("approval_deferred", f"User {uid} qualifies for chat {chat}. The write budget is unavailable; the request stays pending and read checks continue.",
+                        emit("approval_deferred", f"User {uid} qualifies for chat {chat}. {exc} The request stays pending.",
                              chat_id=chat, user_id=uid, **failure(exc))
                         continue
                     finally:

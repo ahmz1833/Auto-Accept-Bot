@@ -2,6 +2,7 @@
 
 import asyncio
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import time
 import uuid
 from urllib.error import HTTPError
@@ -16,7 +17,25 @@ class AccountPaused(RuntimeError):
 
 
 class WriteBudgetReached(RuntimeError):
-    pass
+    def __init__(self, reason, until, used, limit):
+        retry_at = datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds")
+        self.details = dict(defer_reason=reason, retry_at=retry_at, writes_used=used, writes_per_hour=limit)
+        cause = ("A previous write has an uncertain outcome" if reason == "uncertain_write"
+                 else "The rolling hourly write limit has been reached")
+        super().__init__(f"{cause}. Writes can resume at {retry_at}. The rolling budget has used {used} of {limit} writes.")
+
+
+def write_cooldown(state, now, seconds, interrupted_at=None):
+    until = state.get("writes_paused_until", 0)
+    if until > now:
+        # Older workers stored a deadline exactly one hour after the uncertain write.
+        started = state.get("uncertain_write_at", until - 3600)
+        interrupted_at = started if interrupted_at is None else max(started, interrupted_at)
+    if interrupted_at is None:
+        return 0
+    state["uncertain_write_at"] = interrupted_at
+    state["writes_paused_until"] = interrupted_at + seconds
+    return state["writes_paused_until"]
 
 
 class PolicyChanged(RuntimeError):
@@ -131,8 +150,7 @@ class Gate:
                     # Each write was already charged before it could reach Telegram.
                     was_write = pending.get("write", pending["time"] in state.get("writes", []))
                     if was_write:
-                        state["writes_paused_until"] = max(
-                            state.get("writes_paused_until", 0), pending["time"] + 3600)
+                        write_cooldown(state, now, cfg.uncertain_write_cooldown, pending["time"])
                     recovered = "write" if was_write else "read"
                     del state["inflight"]
                     return True
@@ -149,9 +167,13 @@ class Gate:
                 if wait:
                     return False
                 writes = [t for t in state.get("writes", []) if now - t < 3600]
+                cooldown_until = write_cooldown(state, now, cfg.uncertain_write_cooldown)
                 if write:
-                    if now < state.get("writes_paused_until", 0) or len(writes) >= cfg.writes_per_hour:
-                        raise WriteBudgetReached
+                    limit = cfg.writes_per_hour
+                    quota_until = writes[-limit] + 3600 if len(writes) >= limit else 0
+                    if now < max(cooldown_until, quota_until):
+                        reason = "uncertain_write" if cooldown_until > quota_until else "hourly_limit"
+                        raise WriteBudgetReached(reason, max(cooldown_until, quota_until), len(writes), limit)
                     writes.append(now)
                 else:
                     reads.append(now)
@@ -163,7 +185,7 @@ class Gate:
 
             await self.change_budget(reserve, "reservation", method)
             if recovered:
-                emit("interrupted_rpc_recovered", f"Recovered an interrupted Telegram {recovered} reservation from a previous pod. Reads can continue.", kind=recovered)
+                emit("interrupted_rpc_recovered", f"Recovered an unfinished Telegram {recovered} reservation. Reads can continue.", kind=recovered)
                 continue
             if not wait:
                 break
@@ -214,7 +236,7 @@ class Gate:
                 if dispatched:
                     state[last_kind] = state["last"]
                 if signal == "uncertain_write":
-                    state["writes_paused_until"] = time.time() + 3600
+                    write_cooldown(state, completed_at, cfg.uncertain_write_cooldown, completed_at)
                 elif signal == "manual":
                     state["hold"] = token
                 elif signal == "timed":
@@ -224,6 +246,6 @@ class Gate:
             if signal:
                 message = {"manual": "Telegram reported an account restriction. All replicas are paused until the operator resolves it and acknowledges this hold.",
                            "timed": f"Telegram requested a {seconds}-second wait. All replicas resume automatically after the additional 60-second margin.",
-                           "uncertain_write": "A write was interrupted with an unknown outcome. Reads can continue. Writes resume after one hour."}
-                emit("account_pause", message[signal], level="warning", reason=signal, wait_seconds=3600 if signal == "uncertain_write" else seconds + 60 if signal == "timed" else None,
+                           "uncertain_write": f"A write was interrupted with an unknown outcome. Reads continue. Writes resume after {cfg.uncertain_write_cooldown} seconds."}
+                emit("account_pause", message[signal], level="warning", reason=signal, wait_seconds=cfg.uncertain_write_cooldown if signal == "uncertain_write" else seconds + 60 if signal == "timed" else None,
                      resume_token=token if signal == "manual" else None)

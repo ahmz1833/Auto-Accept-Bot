@@ -24,6 +24,7 @@ policy: |
   reference_roster_retry_seconds = 300
   read_spacing_seconds = 1
   write_spacing_seconds = 2
+  uncertain_write_cooldown_seconds = 300
   reads_per_minute = 60
   writes_per_hour = 200
   # receipt_chat = -1000000000003
