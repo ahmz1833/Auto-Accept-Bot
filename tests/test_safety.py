@@ -72,6 +72,39 @@ class AccountSafetyTests(unittest.IsolatedAsyncioTestCase):
             await self.b.call(True, other)
         other.assert_not_awaited()
 
+
+    async def test_kubernetes_timeouts_do_not_replay_or_charge_a_write_twice(self):
+        for stage in ("reserve", "finish"):
+            for committed in (False, True):
+                with self.subTest(stage=stage, committed=committed):
+                    store = MemoryStore()
+                    change = store.change
+                    failed = False
+
+                    async def flaky(edit, suffix):
+                        nonlocal failed
+                        if edit.__name__ == stage and not failed:
+                            failed = True
+                            if committed:
+                                await change(edit, suffix)
+                            raise TimeoutError()
+                        return await change(edit, suffix)
+
+                    store.change = flaky
+                    gate = Gate(store, lambda: self.cfg, Mock())
+                    send = AsyncMock(return_value="approved")
+                    token = write_guard.set(AsyncMock())
+                    try:
+                        with patch("auto_accept.rate.asyncio.sleep", new_callable=AsyncMock):
+                            self.assertEqual(await gate.call(True, send), "approved")
+                    finally:
+                        write_guard.reset(token)
+                    send.assert_awaited_once()
+                    self.assertTrue(failed)
+                    self.assertEqual(len(store.data["budget"]["writes"]), 1)
+                    self.assertNotIn("inflight", store.data["budget"])
+                    self.assertNotIn("writes_paused_until", store.data["budget"])
+
     async def test_exclusive_inflight_reservation(self):
         entered = asyncio.Event()
         release = asyncio.Event()

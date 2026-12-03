@@ -4,6 +4,7 @@ import asyncio
 from contextvars import ContextVar
 import time
 import uuid
+from urllib.error import HTTPError
 
 from telethon import errors, functions
 
@@ -90,23 +91,39 @@ class Gate:
 
         client._sender.send = guarded
 
+    async def change_budget(self, edit, stage, method):
+        for attempt in range(1, 4):
+            try:
+                return await self.kube.change(edit, "budget")
+            except OSError as exc:
+                if attempt == 3 or (isinstance(exc, HTTPError) and exc.code != 429 and exc.code < 500):
+                    raise
+                emit("budget_update_retry",
+                     f"Kubernetes did not confirm the budget {stage} for {method}. "
+                     f"Retrying the budget update in {attempt} second(s).",
+                     level="warning", method=method, budget_stage=stage, attempt=attempt, **failure(exc))
+                await asyncio.sleep(attempt)
+
     async def call(self, write, send, method="unknown"):
         token = uuid.uuid4().hex
         last_kind = "last_write" if write else "last_read"
         while True:
             self.lease.check()
             cfg = self.config()
-            now = time.time()
             wait = 0
             recovered = None
 
             def reserve(state):
                 nonlocal wait, recovered
                 wait, recovered = 0, None
+                now = time.time()
                 if state.get("hold") and state["hold"] != cfg.resume_token:
                     raise AccountPaused
                 pending = state.get("inflight")
                 if pending:
+                    # The previous PUT may have committed before its response timed out.
+                    if pending["token"] == token:
+                        return False
                     if now - pending["time"] <= 90:
                         wait = 5
                         return False
@@ -144,7 +161,7 @@ class Gate:
                 state.pop("hold", None)
                 return True
 
-            await self.kube.change(reserve, "budget")
+            await self.change_budget(reserve, "reservation", method)
             if recovered:
                 emit("interrupted_rpc_recovered", f"Recovered an interrupted Telegram {recovered} reservation from a previous pod. Reads can continue.", kind=recovered)
                 continue
@@ -179,11 +196,15 @@ class Gate:
             seconds = getattr(exc, "seconds", 0)
             raise
         finally:
+            completed_at = time.time()
             def finish(state):
+                if state.get("last_finished_token") == token:
+                    return False
                 if (state.get("inflight") or {}).get("token") != token:
                     raise AccountPaused
                 state.pop("inflight")
-                state["last"] = time.time()
+                state["last_finished_token"] = token
+                state["last"] = completed_at
                 if write and dispatched:
                     state["writes"][-1] = state["last"]
                 elif not write and dispatched:
@@ -199,7 +220,7 @@ class Gate:
                 elif signal == "timed":
                     state["until"] = max(state.get("until", 0), time.time() + seconds + 60)
                 return True
-            await self.kube.change(finish, "budget")
+            await self.change_budget(finish, "completion", method)
             if signal:
                 message = {"manual": "Telegram reported an account restriction. All replicas are paused until the operator resolves it and acknowledges this hold.",
                            "timed": f"Telegram requested a {seconds}-second wait. All replicas resume automatically after the additional 60-second margin.",
