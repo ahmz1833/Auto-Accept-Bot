@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import tomllib
 
-from .sources import ConfigError, Policy, chat_id, integer, table
+from .sources import ConfigError, Policy, chat_id, table
 
 
 @dataclass(frozen=True)
@@ -38,26 +38,32 @@ class Config:
         dry_run = worker.get("dry_run", True)
         if type(dry_run) is not bool:
             raise ConfigError("dry_run must be boolean")
-        interval = integer(worker.get("scan_seconds", 300), 30, 86400)
+        def setting(name, default, low, high):
+            value = worker.get(name, default)
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigError(f"{name} must be an integer from {low} through {high}")
+            return value
+
+        interval = setting("scan_seconds", 300, 30, 86400)
         receipt = chat_id(worker["receipt_chat"]) if "receipt_chat" in worker else None
         policy = Policy.parse(data.get("policy", {}))
         if not dry_run and (policy.blacklist.ids or policy.blacklist.messages) and not receipt:
             raise ConfigError("configure a private receipt chat for live kicks")
-        legacy = integer(worker.get("rpc_spacing_seconds", 10), 1, 3600)
+        legacy = setting("rpc_spacing_seconds", 10, 1, 3600)
         shared = "read_spacing_seconds" not in worker and "write_spacing_seconds" not in worker
-        read_spacing = integer(worker.get("read_spacing_seconds", legacy), 1, 3600)
-        write_spacing = integer(worker.get("write_spacing_seconds", legacy), 1, 3600)
-        reads = integer(worker.get("reads_per_minute", 60), 1, 3600)
-        writes = integer(worker.get("writes_per_hour", 10), 1, 86400)
-        maximum = integer(worker.get("scan_max_seconds", max(interval, 600)), interval, 86400)
+        read_spacing = setting("read_spacing_seconds", legacy, 0, 3600)
+        write_spacing = setting("write_spacing_seconds", legacy, 1, 3600)
+        reads = setting("reads_per_minute", 60, 1, 3600)
+        writes = setting("writes_per_hour", 10, 1, 86400)
+        maximum = setting("scan_max_seconds", max(interval, 600), interval, 86400)
         token = worker.get("resume_token", "")
         if not isinstance(token, str):
             raise ConfigError("resume_token must be a string")
-        refresh = integer(worker.get("policy_refresh_seconds", 300), 30, 86400)
-        ttl = integer(worker.get("policy_ttl_seconds", max(600, 2 * refresh)), refresh + 1, 172800)
-        positive = integer(worker.get("membership_positive_ttl_seconds", 300), 0, 86400)
-        negative = integer(worker.get("membership_negative_ttl_seconds", 60), 0, 86400)
-        size = integer(worker.get("membership_cache_size", 4096), 1, 100000)
+        refresh = setting("policy_refresh_seconds", 300, 30, 86400)
+        ttl = setting("policy_ttl_seconds", max(600, 2 * refresh), refresh + 1, 172800)
+        positive = setting("membership_positive_ttl_seconds", 300, 0, 86400)
+        negative = setting("membership_negative_ttl_seconds", 60, 0, 86400)
+        size = setting("membership_cache_size", 4096, 1, 100000)
         return cls(policy, dry_run, interval, receipt, read_spacing, write_spacing, reads, shared,
                    writes, token, refresh, ttl, positive, negative, size, maximum)
 

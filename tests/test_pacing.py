@@ -58,11 +58,28 @@ class PacingTests(unittest.IsolatedAsyncioTestCase):
             await gate.call(False, AsyncMock())
             self.assertEqual(now, 10060)
 
+    async def test_zero_read_spacing_preserves_rolling_limit(self):
+        cfg = config("read_spacing_seconds=0\nreads_per_minute=60")
+        store = MemoryStore()
+        gate = Gate(store, lambda: cfg, Mock())
+        now = 10000
+        stamps = []
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+        async def send():
+            stamps.append(now)
+        with patch("auto_accept.rate.time") as clock, patch("auto_accept.rate.asyncio.sleep", advance):
+            clock.time.side_effect = lambda: now
+            for _ in range(61):
+                await gate.call(False, send)
+        self.assertEqual(stamps, [10000] * 60 + [10060])
+
     def test_legacy_spacing_and_validation(self):
         old = config("rpc_spacing_seconds=17")
         self.assertTrue(old.shared_spacing)
         self.assertEqual((old.read_spacing, old.write_spacing), (17,17))
-        for setting in ("read_spacing_seconds=0", "reads_per_minute=false", "scan_max_seconds=299"):
+        for setting in ("read_spacing_seconds=-1", "reads_per_minute=false", "scan_max_seconds=299"):
             with self.assertRaises(ConfigError):
                 config(setting)
 
