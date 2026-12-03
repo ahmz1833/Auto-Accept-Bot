@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -127,3 +128,11 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.client.return_value.full_chat.participants = types.ChatParticipantsForbidden(15)
         with self.assertRaises(SourceError):
             await self.api.roster(peer)
+
+    async def test_pending_can_include_telegram_request_date(self):
+        date = datetime.now(timezone.utc)
+        self.client.side_effect = [
+            SimpleNamespace(users=[], importers=[SimpleNamespace(user_id=9, date=date)]),
+            SimpleNamespace(users=[], importers=[]),
+        ]
+        self.assertEqual([item async for item in self.api.pending("chat", with_dates=True)], [(9, 9, date)])

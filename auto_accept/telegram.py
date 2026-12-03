@@ -110,7 +110,7 @@ class Telegram:
             raise SourceError("list message unavailable")
         return parse_ids(msg.message)
 
-    async def pending(self, peer):
+    async def pending(self, peer, *, with_dates=False):
         offset_date, offset_user = None, types.InputUserEmpty()
         previous_cursor = None
         while True:
@@ -129,7 +129,8 @@ class Telegram:
             offset_date = last.date
             offset_user = users.get(last.user_id) or last.user_id
             for request in page.importers:
-                yield request.user_id, users.get(request.user_id) or request.user_id
+                item = (request.user_id, users.get(request.user_id) or request.user_id)
+                yield (*item, request.date) if with_dates else item
 
 
     async def roster(self, peer):

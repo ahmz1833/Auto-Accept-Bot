@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import asyncio
 from contextlib import asynccontextmanager
 import unittest
@@ -30,9 +31,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         return Config.decode(self.raw), digest(self.raw)
 
     async def test_all_targets_ack_rearm_and_future_requests(self):
-        async def pending(peer):
+        async def pending(peer, *, with_dates):
             for uid in (21, 22, 23):
-                yield uid, uid
+                yield uid, uid, datetime.fromtimestamp(100, timezone.utc)
         self.api.pending = pending
         self.api.member.side_effect = lambda peer, uid: (peer, uid) == (-16, 21)
         self.api.kick.side_effect = lambda *args: None
@@ -92,8 +93,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dry_run_has_no_moderation_or_receipt_writes(self):
         self.raw = self.raw.replace(b"dry_run=false", b"dry_run=true")
-        async def pending(peer):
-            yield 22, 22
+        async def pending(peer, *, with_dates):
+            yield 22, 22, datetime.fromtimestamp(100, timezone.utc)
         self.api.pending = pending
         self.api.member.return_value = True
         await self.worker.control(self.lease)
@@ -107,9 +108,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.raw = self.raw.replace(b"references=[-18]", b"references=[-18,-19]")
         self.queue.clear()
         self.api.roster.side_effect = [SourceError("member list hidden"), frozenset([40])]
-        async def pending(peer):
+        async def pending(peer, *, with_dates):
             for uid in [40, 41, 22]:
-                yield uid, uid
+                yield uid, uid, datetime.fromtimestamp(100, timezone.utc)
         self.api.pending = pending
         await self.worker.control(self.lease)
         with patch("auto_accept.worker.emit") as log:
@@ -120,6 +121,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         pending_log = next(c for c in log.call_args_list if c.args[0] == "request_pending")
         self.assertEqual(pending_log.kwargs["reason"], "reference_roster_unavailable")
         self.assertEqual(pending_log.kwargs["unavailable_reference_chats"], [-18])
+        approved = next(c for c in log.call_args_list if c.args[0] == "approved")
+        self.assertEqual(approved.kwargs["request_time"], "1970-01-01T00:01:40+00:00")
+        self.assertGreater(approved.kwargs["request_to_approval_seconds"], 0)
 
     async def test_four_shards_overlap_and_each_shard_is_scanned_once(self):
         entered = []

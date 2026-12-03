@@ -210,7 +210,7 @@ class Worker:
                 return True
             await self.kube.change(done)
         allowed = set(state["allowed"])
-        async for uid, user in self.api.pending(peer):
+        async for uid, user, requested_at in self.api.pending(peer, with_dates=True):
             pending_count += 1
             if uid in active:
                 emit("request_pending", f"User {uid} is in the removal queue. Leaving the join request pending in chat {chat}.",
@@ -251,7 +251,8 @@ class Worker:
                         write_guard.reset(guard_token)
                     if approved:
                         emit("approved", f"Telegram approved the join request for user {uid} in chat {chat}.",
-                             chat_id=chat, user_id=uid)
+                             chat_id=chat, user_id=uid, request_time=requested_at.isoformat(),
+                             request_to_approval_seconds=round(time.time() - requested_at.timestamp(), 1))
                     else:
                         emit("request_already_handled", f"The join request for user {uid} in chat {chat} had already been handled.",
                              chat_id=chat, user_id=uid)

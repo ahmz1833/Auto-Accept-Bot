@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -91,8 +92,8 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config.decode(b"[worker]\ndry_run=false\n[policy]\nchats=[-12]\nreferences=[-22]")
         worker = Worker(Mock(), self.api, lambda: (cfg, "cfg"), Mock(), 0, 16)
         worker.guard = AsyncMock()
-        async def pending(peer):
-            yield 42, 42
+        async def pending(peer, *, with_dates):
+            yield 42, 42, datetime.fromtimestamp(100, timezone.utc)
         self.api.pending = pending
         self.api.roster.return_value = frozenset([42])
         state = {"version":"v1", "queued":[], "allowed":[]}

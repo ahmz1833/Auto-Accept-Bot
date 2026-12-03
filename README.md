@@ -37,7 +37,7 @@ helm upgrade --install auto-accept charts/auto-accept-bot \
 kubectl -n auto-accept-bot logs deployment/auto-accept-worker
 ```
 
-Start with one replica in dry-run. An additional replica needs another local login, a separately named Secret and another entry under `sessionSecrets`. Keep each slot name paired with its own session. Raise `replicaCount` after adding the Secret. A pod without a free slot stays unready. Stable egress for each authorization reduces changes of connection location.
+Start with one replica in dry-run. With one session Secret, a single pod owns Telegram and any additional pods wait for failover. A healthy standby reports Ready and logs `worker_standby`. It checks the slot every 15 seconds. A failed owner’s lease can take 90 seconds to expire. Extra independent sessions for the same account can be registered in `sessionSecrets` if multiple Telegram-connected pods are desired. Keep each slot name paired with its own authorization.
 
 ## Edit a policy
 
@@ -46,6 +46,7 @@ Set `policy` in the Helm values to a TOML string. The worker reads the projected
 ```toml
 [worker]
 dry_run = true
+scan_concurrency = 1
 scan_seconds = 300
 scan_max_seconds = 600
 policy_refresh_seconds = 300
@@ -93,12 +94,12 @@ A timed flood response sets a persistent, account-wide cooldown through the serv
 
 ## Kubernetes operation
 
-The chart uses 16 chat partitions. Pods claim one session Lease each, then compete for due partitions and a separate policy refresh Lease. Extra replicas share the same Telegram allowance. A pod cancels work when it cannot renew a lease. Shared ConfigMap updates use Kubernetes resource versions to preserve concurrent progress. The queue and budget ConfigMaps are retained across Helm uninstall. Preserve them during upgrades and recovery. Deleting or replacing them discards queue history, rate limits and holds.
+The chart uses 16 chat partitions. Each active pod processes up to `scan_concurrency` different partitions concurrently (1–16, default 1). Edits take effect on the next scheduling pass. Each partition scans its due chats sequentially. Concurrent applicants share each roster refresh. All scans use the same serialized Telegram account budget. Pods claim one session Lease each, then compete for due partitions and a separate policy refresh Lease. Extra replicas share the same Telegram allowance. A pod cancels work when it cannot renew a lease. Shared ConfigMap updates use Kubernetes resource versions to preserve concurrent progress. The queue and budget ConfigMaps are retained across Helm uninstall. Preserve them during upgrades and recovery. Deleting or replacing them discards queue history, rate limits and holds.
 
 The chart runs as UID 10001 with a read-only root filesystem, no Linux capabilities and a memory-backed directory for exec probes. There is no Service. A NetworkPolicy denies ingress. Egress requires DNS, the Kubernetes API and Telegram data centers. The ServiceAccount can get or update only its pre-created, named coordination objects and can read its policy. Protect write access to policy, Lease and state objects and restrict access to logs, which contain moderation IDs. Use `nodeSelector`, `tolerations` and `imagePullSecrets` in environment-specific values.
 
-The first container log event is `worker_starting`, emitted before configuration, cluster or Telegram access. Subsequent events report slot waiting, session acquisition, Telegram authorization and policy loading. Each JSON record includes a human-readable `message`. Membership checks explain presence or absence, the reference chat and user, cache source and remaining TTL. Chat scans log each decision and a completion summary. Error records include exception chains, safe call sites, protocol codes when available, operation context and recovery information. Credentials, Telegram message bodies, exception locals and request headers are excluded.
+The first container log event is `worker_starting`, emitted before configuration, cluster or Telegram access. Subsequent events report slot waiting, session acquisition, Telegram authorization and policy loading. Each JSON record includes a human-readable `message`. Membership checks explain presence or absence, the reference chat and user, cache source and remaining TTL. Chat scans log each decision and a completion summary. Successful approvals include the timestamp Telegram provided on the pending request and `request_to_approval_seconds`, measured through the successful response and budget update. Error records include exception chains, safe call sites, protocol codes when available, operation context and recovery information. Credentials, Telegram message bodies, exception locals and request headers are excluded.
 
-Readiness reflects policy availability and account holds. Liveness tracks the event loop, so Telegram cooldowns do not trigger restart loops. For an immediate operational stop, scale the Deployment to zero. Keep its budget and queue state for the next startup.
+Active and standby readiness reflect policy availability and account holds. Standbys validate local settings and credentials and check the shared policy and budget on each 15-second slot check. Liveness tracks the event loop, so Telegram cooldowns do not trigger restart loops. For an immediate operational stop, scale the Deployment to zero. Keep its budget and queue state for the next startup.
 
 At steady idle, each active pod samples two shared ConfigMaps once per 15 seconds and renews one session Lease once per 25 seconds. This amounts to about 10.4 API requests per minute per pod, including 2.4 writes. A Telegram application RPC adds two budget updates and their resource-version reads. Active shards, policy refreshes, moderation progress and conflicts add traffic. The 16 shard Leases are acquired when due work exists. Readiness and liveness probes read a local file.
