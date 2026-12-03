@@ -1,0 +1,12 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "auto-accept.fullname" . }}
+  labels:
+    {{- include "auto-accept.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "auto-accept.labels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress: []

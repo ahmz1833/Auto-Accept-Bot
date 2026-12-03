@@ -1,0 +1,35 @@
+replicaCount: 1
+image:
+  repository: localhost/auto-accept-bot
+  tag: "0.1.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+# Each slot references its own independently authorized Secret for the SAME account.
+sessionSecrets:
+  first: auto-accept-telegram
+resources:
+  requests: {cpu: 50m, memory: 96Mi}
+  limits: {cpu: 500m, memory: 256Mi}
+policy: |
+  [worker]
+  dry_run = true
+  scan_seconds = 300
+  rpc_spacing_seconds = 10
+  writes_per_hour = 10
+  # receipt_chat = -1000000000003
+
+  [policy]
+  folders = ["Join requests"]
+  chats = []
+  references = []
+
+  [policy.whitelist]
+  ids = []
+  messages = []
+
+  [policy.blacklist]
+  ids = []
+  messages = []

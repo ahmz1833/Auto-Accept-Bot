@@ -1,0 +1,95 @@
+{{- if gt (int .Values.replicaCount) (len .Values.sessionSecrets) }}
+{{- fail "each active replica requires its own session Secret" }}
+{{- end }}
+{{- $slots := keys .Values.sessionSecrets | sortAlpha }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "auto-accept.fullname" . }}
+  labels:
+    {{- include "auto-accept.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  selector:
+    matchLabels:
+      {{- include "auto-accept.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "auto-accept.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "auto-accept.fullname" . }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag }}{{ with .Values.image.digest }}@{{ . }}{{ end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: RESOURCE_NAME
+              value: {{ include "auto-accept.fullname" . }}
+            - name: SESSION_SLOTS
+              value: {{ join "," $slots | quote }}
+            - name: SHARDS
+              value: "16"
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            exec: {command: ["python", "-m", "auto_accept.health", "live"]}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 4
+          readinessProbe:
+            exec: {command: ["python", "-m", "auto_accept.health", "ready"]}
+            periodSeconds: 10
+            timeoutSeconds: 4
+          volumeMounts:
+            - {name: runtime, mountPath: /run/worker}
+            - {name: config, mountPath: /etc/auto-accept, readOnly: true}
+            - {name: sessions, mountPath: /etc/telegram, readOnly: true}
+      volumes:
+        - name: runtime
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        - name: config
+          configMap:
+            name: {{ include "auto-accept.fullname" . }}-config
+        - name: sessions
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- range $slot := $slots }}
+              - secret:
+                  name: {{ index $.Values.sessionSecrets $slot }}
+                  items:
+                    {{- range $key := list "api_id" "api_hash" "session" }}
+                    - {key: {{ $key }}, path: {{ $slot }}/{{ $key }}}
+                    {{- end }}
+              {{- end }}

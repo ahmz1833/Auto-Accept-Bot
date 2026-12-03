@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "auto-accept.fullname" . }}-config
+  labels:
+    {{- include "auto-accept.labels" . | nindent 4 }}
+data:
+  policy.toml: |
+    {{- required "policy must contain TOML configuration" .Values.policy | nindent 4 }}

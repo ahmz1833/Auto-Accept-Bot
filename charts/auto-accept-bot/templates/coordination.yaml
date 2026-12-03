@@ -1,0 +1,70 @@
+{{- $root := . }}
+{{- $base := include "auto-accept.fullname" . }}
+{{- range $suffix := list "state" "budget" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $base }}-{{ $suffix }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "auto-accept.labels" $root | nindent 4 }}
+{{- end }}
+{{- $leases := list "control" }}
+{{- range $i := until 16 }}
+{{- $leases = append $leases (printf "shard-%d" $i) }}
+{{- end }}
+{{- range $slot := keys .Values.sessionSecrets | sortAlpha }}
+{{- $leases = append $leases (printf "session-%s" $slot) }}
+{{- end }}
+{{- range $suffix := $leases }}
+---
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: {{ $base }}-{{ $suffix }}
+  labels:
+    {{- include "auto-accept.labels" $root | nindent 4 }}
+spec: {}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $base }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $base }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-config" $base | quote }}]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-state" $base | quote }}, {{ printf "%s-budget" $base | quote }}]
+    verbs: ["get", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames:
+      {{- range $suffix := $leases }}
+      - {{ $base }}-{{ $suffix }}
+      {{- end }}
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $base }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $base }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $base }}

@@ -1,0 +1,4 @@
+**
+!auto_accept/
+!auto_accept/*.py
+!requirements.lock

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: auto-accept-bot
+description: Telegram join-request and member-removal worker
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
