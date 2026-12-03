@@ -17,13 +17,16 @@ policy: |
   [worker]
   dry_run = true
   scan_seconds = 300
+  scan_max_seconds = 600
   policy_refresh_seconds = 300
   policy_ttl_seconds = 600
   membership_positive_ttl_seconds = 300
   membership_negative_ttl_seconds = 60
   membership_cache_size = 4096
-  rpc_spacing_seconds = 10
-  writes_per_hour = 10
+  read_spacing_seconds = 1
+  write_spacing_seconds = 2
+  reads_per_minute = 60
+  writes_per_hour = 200
   # receipt_chat = -1000000000003
 
   [policy]

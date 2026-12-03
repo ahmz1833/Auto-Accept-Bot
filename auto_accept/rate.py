@@ -91,6 +91,7 @@ class Gate:
 
     async def call(self, write, send, method="unknown"):
         token = uuid.uuid4().hex
+        last_kind = "last_write" if write else "last_read"
         while True:
             self.lease.check()
             cfg = self.config()
@@ -120,7 +121,13 @@ class Gate:
                 until = state.get("until", 0)
                 if now < until:
                     raise AccountPaused
-                wait = max(0, state.get("last", 0) + cfg.rpc_spacing - now)
+                last = state.get("last", 0)
+                previous = last if cfg.shared_spacing else state.get(last_kind, last)
+                spacing = cfg.write_spacing if write else cfg.read_spacing
+                wait = max(0, previous + spacing - now)
+                reads = [t for t in state.get("reads", []) if now - t < 60]
+                if not write and len(reads) >= cfg.reads_per_minute:
+                    wait = max(wait, reads[-cfg.reads_per_minute] + 60 - now)
                 if wait:
                     return False
                 writes = [t for t in state.get("writes", []) if now - t < 3600]
@@ -128,6 +135,10 @@ class Gate:
                     if now < state.get("writes_paused_until", 0) or len(writes) >= cfg.writes_per_hour:
                         raise WriteBudgetReached
                     writes.append(now)
+                else:
+                    reads.append(now)
+                state["reads"] = reads
+                state[last_kind] = now
                 state.update(last=now, inflight={"token": token, "time": now, "write": write, "method": method}, writes=writes)
                 state.pop("hold", None)
                 return True
@@ -174,8 +185,12 @@ class Gate:
                 state["last"] = time.time()
                 if write and dispatched:
                     state["writes"][-1] = state["last"]
+                elif not write and dispatched:
+                    state["reads"][-1] = state["last"]
                 elif write:
                     state["writes"].pop()  # The final policy or TTL guard stopped dispatch.
+                if dispatched:
+                    state[last_kind] = state["last"]
                 if signal == "uncertain_write":
                     state["writes_paused_until"] = time.time() + 3600
                 elif signal == "manual":

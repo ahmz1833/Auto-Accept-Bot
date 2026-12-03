@@ -11,7 +11,10 @@ class Config:
     dry_run: bool
     scan_seconds: int
     receipt_chat: int | None
-    rpc_spacing: int
+    read_spacing: int
+    write_spacing: int
+    reads_per_minute: int
+    shared_spacing: bool
     writes_per_hour: int
     resume_token: str
     policy_refresh: int
@@ -19,6 +22,7 @@ class Config:
     member_positive_ttl: int
     member_negative_ttl: int
     member_cache_size: int
+    max_scan_seconds: int
 
     @classmethod
     def decode(cls, raw):
@@ -27,7 +31,8 @@ class Config:
         data = table(tomllib.loads(raw.decode("utf-8")), {"worker", "policy"})
         worker = table(data.get("worker", {}), {
             "dry_run", "scan_seconds", "receipt_chat", "rpc_spacing_seconds", "writes_per_hour",
-            "resume_token", "policy_refresh_seconds", "policy_ttl_seconds",
+            "resume_token", "policy_refresh_seconds", "policy_ttl_seconds", "scan_max_seconds",
+            "read_spacing_seconds", "write_spacing_seconds", "reads_per_minute",
             "membership_positive_ttl_seconds", "membership_negative_ttl_seconds", "membership_cache_size",
         })
         dry_run = worker.get("dry_run", True)
@@ -38,8 +43,13 @@ class Config:
         policy = Policy.parse(data.get("policy", {}))
         if not dry_run and (policy.blacklist.ids or policy.blacklist.messages) and not receipt:
             raise ConfigError("configure a private receipt chat for live kicks")
-        spacing = integer(worker.get("rpc_spacing_seconds", 10), 10, 3600)
-        writes = integer(worker.get("writes_per_hour", 10), 1, 10)
+        legacy = integer(worker.get("rpc_spacing_seconds", 10), 1, 3600)
+        shared = "read_spacing_seconds" not in worker and "write_spacing_seconds" not in worker
+        read_spacing = integer(worker.get("read_spacing_seconds", legacy), 1, 3600)
+        write_spacing = integer(worker.get("write_spacing_seconds", legacy), 1, 3600)
+        reads = integer(worker.get("reads_per_minute", 60), 1, 3600)
+        writes = integer(worker.get("writes_per_hour", 10), 1, 86400)
+        maximum = integer(worker.get("scan_max_seconds", max(interval, 600)), interval, 86400)
         token = worker.get("resume_token", "")
         if not isinstance(token, str):
             raise ConfigError("resume_token must be a string")
@@ -48,8 +58,8 @@ class Config:
         positive = integer(worker.get("membership_positive_ttl_seconds", 300), 0, 86400)
         negative = integer(worker.get("membership_negative_ttl_seconds", 60), 0, 86400)
         size = integer(worker.get("membership_cache_size", 4096), 1, 100000)
-        return cls(policy, dry_run, interval, receipt, spacing, writes, token,
-                   refresh, ttl, positive, negative, size)
+        return cls(policy, dry_run, interval, receipt, read_spacing, write_spacing, reads, shared,
+                   writes, token, refresh, ttl, positive, negative, size, maximum)
 
     @classmethod
     def load(cls, path):

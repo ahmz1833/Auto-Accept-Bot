@@ -53,6 +53,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.api.client.assert_awaited_once()
         self.assertEqual(self.api.client.await_args.args[0].random_id, first_id)
         self.kube.data["state"]["progress"] = {}
+        self.kube.data["state"]["schedule"] = {}
         await self.worker.scan(self.lease, 0)
         self.assertIn(((-16, 21),), self.api.approve.await_args_list)
         self.api.kick.assert_awaited_once()

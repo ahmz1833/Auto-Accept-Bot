@@ -35,11 +35,33 @@ def merge_snapshot(state, revision, targets, allowed, queued, live, checked):
                 jobs[str(uid)] = {"id": secrets.randbits(62) + 1, "done": [], "acked": False}
     if state.get("signature") != version or state.get("blocked"):
         state["progress"] = {}
+        state["schedule"] = {}
         state["version"] = secrets.token_hex(16)
     state["signature"] = version
     state.update(config=revision, targets=sorted(targets), allowed=sorted(allowed),
                  queued=sorted(queued), checked=checked, blocked=False)
     return True
+
+
+def due_at(state, chat, base_seconds):
+    key = str(chat)
+    schedule = state.get("schedule", {}).get(key)
+    if schedule:
+        return schedule["due"]
+    return state.get("progress", {}).get(key, 0) + base_seconds
+
+
+def record_scan(state, chat, cfg, *, successful, active, now):
+    key = str(chat)
+    schedule = state.setdefault("schedule", {})
+    interval = cfg.scan_seconds
+    previous = schedule.get(key)
+    if not active and previous and previous["idle"]:
+        interval = min(cfg.max_scan_seconds, max(interval, previous["interval"] * 2))
+    schedule[key] = {"due": now + interval, "interval": interval, "idle": not active}
+    if successful:
+        state.setdefault("progress", {})[key] = now
+    return interval
 
 
 class Worker:
@@ -87,6 +109,9 @@ class Worker:
                 emit(event, f"Policy available for {len(targets)} watched chats with {len(allowed)} whitelisted users and {len(queued)} queued removals.",
                      targets=len(targets), whitelist_count=len(allowed), removal_count=len(queued),
                      reference_groups=len(cfg.policy.references), dry_run=cfg.dry_run,
+                     read_spacing_seconds=cfg.read_spacing, write_spacing_seconds=cfg.write_spacing,
+                     reads_per_minute=cfg.reads_per_minute, writes_per_hour=cfg.writes_per_hour,
+                     scan_seconds=cfg.scan_seconds, scan_max_seconds=cfg.max_scan_seconds,
                      policy_generation=state["version"], refresh_seconds=cfg.policy_refresh,
                      snapshot_expires_at=checked + cfg.policy_ttl)
             except BaseException:
@@ -127,6 +152,7 @@ class Worker:
     async def scan_chat(self, state, cfg, chat, lease):
         version = state["version"]
         pending_count = eligible = 0
+        removal_needed = False
         started = time.monotonic()
         emit("scan_started", f"Checking queued removals and pending join requests in chat {chat}.",
              chat_id=chat, dry_run=cfg.dry_run)
@@ -144,6 +170,7 @@ class Worker:
                 self.shard_ok = False
                 continue
             if present:
+                removal_needed = True
                 action = "Dry-run would remove" if cfg.dry_run else "Preparing to remove"
                 emit("kick_intent", f"{action} queued user {uid} from chat {chat}.",
                      chat_id=chat, user_id=uid, dry_run=cfg.dry_run)
@@ -168,6 +195,10 @@ class Worker:
                 try:
                     with context(user_id=uid, operation="remove_user"):
                         await self.api.kick(peer, uid)
+                except WriteBudgetReached as exc:
+                    emit("removal_deferred", f"Removal of user {uid} from chat {chat} is still queued. The write budget is unavailable; read checks continue.",
+                         chat_id=chat, user_id=uid, **failure(exc))
+                    continue
                 finally:
                     write_guard.reset(guard_token)
                 emit("kick_sent", f"Telegram accepted the removal of user {uid} from chat {chat}.", chat_id=chat, user_id=uid)
@@ -209,6 +240,10 @@ class Worker:
                     try:
                         with context(user_id=uid, operation="approve_request"):
                             approved = await self.api.approve(peer, user)
+                    except WriteBudgetReached as exc:
+                        emit("approval_deferred", f"User {uid} qualifies for chat {chat}. The write budget is unavailable; the request stays pending and read checks continue.",
+                             chat_id=chat, user_id=uid, **failure(exc))
+                        continue
                     finally:
                         write_guard.reset(guard_token)
                     if approved:
@@ -223,6 +258,7 @@ class Worker:
         emit("scan_completed", f"Finished chat {chat}. Checked {pending_count} join requests; {eligible} qualified for approval.",
              chat_id=chat, dry_run=cfg.dry_run, pending_requests=pending_count, eligible=eligible,
              queued_removals=len(active), duration_seconds=round(time.monotonic()-started, 1))
+        return bool(eligible or removal_needed)
 
     @staticmethod
     def current_job(state, version, uid, job_id):
@@ -242,22 +278,26 @@ class Worker:
             for chat in state["targets"]:
                 if abs(chat) % self.shards != shard:
                     continue
-                if time.time() - state.get("progress", {}).get(str(chat), 0) < cfg.scan_seconds:
+                if time.time() < due_at(state, chat, cfg.scan_seconds):
                     continue
                 await self.guard(version, lease)
+                active, successful = False, False
                 try:
                     with context(chat_id=chat, shard=shard, dry_run=cfg.dry_run):
-                        await self.scan_chat(state, cfg, chat, lease)
+                        active = await self.scan_chat(state, cfg, chat, lease)
+                        successful = True
                 except (errors.ChatAdminRequiredError, ValueError) as exc:
                     emit("chat_scan_failed", f"Scan of chat {chat} could not finish. {explain(exc)} It will be retried.", level="error", chat_id=chat, shard=shard, dry_run=cfg.dry_run, **failure(exc))
                     self.shard_ok = False
-                    continue
                 def mark(s):
                     if s.get("version") != version:
                         raise PolicyChanged
-                    s.setdefault("progress", {})[str(chat)] = time.time()
+                    record_scan(s, chat, cfg, active=active, successful=successful, now=time.time())
                     return True
-                await self.kube.change(mark)
+                saved = await self.kube.change(mark)
+                delay = saved["schedule"][str(chat)]["interval"]
+                emit("scan_scheduled", f"Chat {chat} is eligible for its next scan in {delay} seconds.",
+                     chat_id=chat, next_scan_seconds=delay, active=active, successful=successful)
         finally:
             write_guard.reset(token)
 
@@ -283,7 +323,7 @@ class Worker:
                     self.control_ok = True
                 elif fresh(state, rev, cfg.policy_ttl):
                     due = {abs(chat) % self.shards for chat in state["targets"]
-                           if time.time() - state.get("progress", {}).get(str(chat), 0) >= cfg.scan_seconds}
+                           if time.time() >= due_at(state, chat, cfg.scan_seconds)}
                     self.shard_ok = True
                     for shard in sorted(due, key=lambda i: (i - self.index) % self.shards):
                         lease = await self.kube.acquire(f"shard-{shard}")

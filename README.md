@@ -47,13 +47,16 @@ Set `policy` in the Helm values to a TOML string. The worker reads the projected
 [worker]
 dry_run = true
 scan_seconds = 300
+scan_max_seconds = 600
 policy_refresh_seconds = 300
 policy_ttl_seconds = 600
 membership_positive_ttl_seconds = 300
 membership_negative_ttl_seconds = 60
 membership_cache_size = 4096
-rpc_spacing_seconds = 10
-writes_per_hour = 10
+read_spacing_seconds = 1
+write_spacing_seconds = 2
+reads_per_minute = 60
+writes_per_hour = 200
 receipt_chat = -1000000000003
 
 [policy]
@@ -74,13 +77,15 @@ Folder numbers select Telegram folder IDs. Strings select exact titles. Overlapp
 
 Reference membership answers are cached per pod, group and user, up to `membership_cache_size` entries (default 4096, least recently used first for eviction). Confirmed presence can authorize requests for `membership_positive_ttl_seconds` (default 300), including after someone leaves the group. Confirmed absence lasts `membership_negative_ttl_seconds` (default 60). A zero TTL disables reuse of that result. Telegram errors are retried and never cached. Policy edits, changed folder or list contents, and recovery from a blocked refresh invalidate the membership cache. Moderation rechecks policy generation and any positive cache expiry before dispatch. Removal checks always use current membership.
 
+Each chat starts with a `scan_seconds` delay after a completed check. Consecutive checks with no actionable work double the delay up to `scan_max_seconds`. Activity resets it to the base interval. A new policy generation resets the schedule. Set both values equal for a fixed interval. Telegram list and folder refreshes use their own timer.
+
 The blacklist is a **one-shot removal queue**. A pending entry prevents approval across all targets, including for otherwise eligible users. The worker checks each current target, records success or confirmed absence and posts a completion receipt in the configured control chat. In supergroups and channels it uses a two-minute expiring removal, with a three-minute buffer before acknowledging. A missing access hash or insufficient permissions keeps the job pending. Workers use folder peers and Telegram’s entity cache first, then page visible dialogs only as far as a configured chat lookup requires. They do not enumerate group rosters to discover unknown IDs.
 
 After acknowledgment the user may qualify for future requests even if the ID remains in the source. To queue that user again, remove the ID from **all** blacklist sources, let a successful live refresh observe the removal, then add it back. Operators retain ownership of the list messages. Receipt retries reuse the original Telegram random ID. The shared state ConfigMap records queue progress across pod restarts.
 
 ## Account limits and recovery
 
-Every replica shares a single in-flight application RPC reservation, including startup RPCs, pagination and membership reads. The minimum spacing is 10 seconds after a response. At most 10 Telegram writes are reserved per rolling hour, counting approvals, kicks and receipts. You can increase spacing or lower the write limit. Dry-run performs real, paced reads and logs intended actions with numeric chat and user IDs. Set `dry_run = false` through the live policy to enable writes.
+Every replica shares a single in-flight application RPC reservation, including startup RPCs, pagination and membership reads. The chart sets a 1-second minimum between reads, a 2-second minimum between writes, 60 reads per rolling minute and 200 writes per rolling hour. There is no hourly read limit. Each interval is measured after the preceding response of the same kind. Network and coordination latency can increase the observed interval. Approvals, removals and receipts each consume one write. All four limits are live worker settings. Older policies containing only `rpc_spacing_seconds` retain a shared gap between all calls. Dry-run performs real, paced reads and logs intended actions with numeric chat and user IDs. Set `dry_run = false` through the live policy to enable writes.
 
 A timed flood response sets a persistent, account-wide cooldown through the server wait plus 60 seconds. An anti-spam or account restriction sets a manual hold. For a manual hold, inspect the account in an official Telegram client, resolve the restriction and review the intended actions. Set `worker.resume_token` to the exact token in the `account_pause` event to resume. After a pod crash the next worker automatically releases an unfinished read reservation after 90 seconds. An unfinished write also recovers automatically; reads can proceed and the deployment defers further writes until an hour after the uncertain attempt. Previously charged writes keep their place in the rolling budget. Keep a single release for this account. Personal use and other Telegram clients consume capacity outside this worker’s budget. Telegram does not publish a universally safe quota. [Telegram API errors](https://core.telegram.org/api/errors) · [Telethon flood limits](https://docs.telethon.dev/en/stable/concepts/errors.html#avoiding-limits)
 

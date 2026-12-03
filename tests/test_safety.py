@@ -28,7 +28,7 @@ class MemoryStore:
 class AccountSafetyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.kube = MemoryStore()
-        self.cfg = SimpleNamespace(dry_run=False, rpc_spacing=10, writes_per_hour=10, resume_token="")
+        self.cfg = SimpleNamespace(dry_run=False, shared_spacing=True, read_spacing=10, write_spacing=10, reads_per_minute=60, writes_per_hour=10, resume_token="")
         self.a, self.b = (Gate(self.kube, lambda: self.cfg, Mock()) for _ in range(2))
 
     async def test_flood_wait_applies_across_sessions_and_survives_restart(self):
