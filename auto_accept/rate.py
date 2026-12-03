@@ -37,9 +37,14 @@ READS = (functions.help.GetConfigRequest, functions.updates.GetStateRequest,
 WRAPPERS = (functions.InvokeWithLayerRequest, functions.InitConnectionRequest, functions.InvokeWithoutUpdatesRequest)
 
 
-def classify(request):
+def unwrap(request):
     while isinstance(request, WRAPPERS):
         request = request.query
+    return request
+
+
+def classify(request):
+    request = unwrap(request)
     if isinstance(request, WRITES):
         return True
     if isinstance(request, READS):
@@ -75,7 +80,7 @@ class Gate:
         async def application(request, ordered):
             write = classify(request)
             async with self.local:
-                return await self.call(write, lambda: send(request, ordered=ordered))
+                return await self.call(write, lambda: send(request, ordered=ordered), type(unwrap(request)).__name__)
 
         def guarded(request, ordered=False):
             if isinstance(request, functions.PingRequest):
@@ -84,27 +89,34 @@ class Gate:
 
         client._sender.send = guarded
 
-    async def call(self, write, send):
+    async def call(self, write, send, method="unknown"):
         token = uuid.uuid4().hex
         while True:
             self.lease.check()
             cfg = self.config()
             now = time.time()
             wait = 0
+            recovered = None
 
             def reserve(state):
-                nonlocal wait
+                nonlocal wait, recovered
+                wait, recovered = 0, None
                 if state.get("hold") and state["hold"] != cfg.resume_token:
                     raise AccountPaused
                 pending = state.get("inflight")
-                if pending and pending["token"] != cfg.resume_token:
-                    if now - pending["time"] > 90:
-                        emit("ambiguous_rpc", resume_token=pending["token"])
-                        raise AccountPaused
-                    wait = 5
-                    return False
-                if pending and now - pending["time"] <= 90:
-                    raise AccountPaused
+                if pending:
+                    if now - pending["time"] <= 90:
+                        wait = 5
+                        return False
+                    # Older releases recorded only a token and reservation time.
+                    # Each write was already charged before it could reach Telegram.
+                    was_write = pending.get("write", pending["time"] in state.get("writes", []))
+                    if was_write:
+                        state["writes_paused_until"] = max(
+                            state.get("writes_paused_until", 0), pending["time"] + 3600)
+                    recovered = "write" if was_write else "read"
+                    del state["inflight"]
+                    return True
                 until = state.get("until", 0)
                 if now < until:
                     raise AccountPaused
@@ -113,19 +125,23 @@ class Gate:
                     return False
                 writes = [t for t in state.get("writes", []) if now - t < 3600]
                 if write:
-                    if len(writes) >= cfg.writes_per_hour:
+                    if now < state.get("writes_paused_until", 0) or len(writes) >= cfg.writes_per_hour:
                         raise WriteBudgetReached
                     writes.append(now)
-                state.update(last=now, inflight={"token": token, "time": now}, writes=writes)
+                state.update(last=now, inflight={"token": token, "time": now, "write": write, "method": method}, writes=writes)
                 state.pop("hold", None)
                 return True
 
             await self.kube.change(reserve, "budget")
+            if recovered:
+                emit("interrupted_rpc_recovered", kind=recovered)
+                continue
             if not wait:
                 break
             await asyncio.sleep(min(wait, 15))
 
         signal = None
+        dispatched = False
         seconds = 0
         try:
             self.lease.check()
@@ -136,11 +152,14 @@ class Gate:
                 await guard()
             self.lease.check()
             async with asyncio.timeout(30):
+                dispatched = True
                 return await send()
         except BaseException as exc:
             signal = restriction(exc)
-            if isinstance(exc, (TimeoutError, OSError, asyncio.CancelledError)) and write:
-                signal = "manual"
+            if dispatched and write and isinstance(exc, (TimeoutError, OSError, asyncio.CancelledError)):
+                signal = "uncertain_write"
+            if dispatched:
+                emit("rpc_failed", method=method, error=type(exc).__name__)
             seconds = getattr(exc, "seconds", 0)
             raise
         finally:
@@ -151,12 +170,14 @@ class Gate:
                 state["last"] = time.time()
                 if write:
                     state["writes"][-1] = state["last"]
-                if signal == "manual":
+                if signal == "uncertain_write":
+                    state["writes_paused_until"] = time.time() + 3600
+                elif signal == "manual":
                     state["hold"] = token
                 elif signal == "timed":
                     state["until"] = max(state.get("until", 0), time.time() + seconds + 60)
                 return True
             await self.kube.change(finish, "budget")
             if signal:
-                emit("account_pause", reason=signal, wait_seconds=seconds + 60 if signal == "timed" else None,
+                emit("account_pause", reason=signal, wait_seconds=3600 if signal == "uncertain_write" else seconds + 60 if signal == "timed" else None,
                      resume_token=token if signal == "manual" else None)

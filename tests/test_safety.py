@@ -91,12 +91,28 @@ class AccountSafetyTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await a
 
-    async def test_unknown_crashed_attempt_blocks_new_traffic(self):
+    async def test_crashed_read_recovers_without_acknowledgment(self):
         self.kube.data["budget"] = {"inflight": {"token": "attempt", "time": time.time() - 100}}
         sender = AsyncMock()
-        with self.assertRaises(AccountPaused):
-            await self.b.call(False, sender)
-        sender.assert_not_awaited()
+        await self.b.call(False, sender)
+        sender.assert_awaited_once()
+        self.assertNotIn("inflight", self.kube.data["budget"])
+
+    async def test_crashed_write_allows_reads_and_quarantines_writes(self):
+        for recorded in ({"write": True}, {}):
+            started = 10000
+            self.kube.data["budget"] = {"inflight": {"token": "old", "time": started, **recorded},
+                                        "writes": [started]}
+            with patch("auto_accept.rate.time.time", return_value=10100):
+                await self.b.call(False, AsyncMock())
+            with patch("auto_accept.rate.time.time", return_value=10120), self.assertRaises(WriteBudgetReached):
+                await self.a.call(True, AsyncMock())
+            token = write_guard.set(AsyncMock())
+            try:
+                with patch("auto_accept.rate.time.time", return_value=13601):
+                    await self.b.call(True, AsyncMock())
+            finally:
+                write_guard.reset(token)
 
     def test_only_supported_application_methods_are_sent(self):
         write = functions.messages.DeleteChatUserRequest(4, 8)
