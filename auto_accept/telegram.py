@@ -131,6 +131,54 @@ class Telegram:
             for request in page.importers:
                 yield request.user_id, users.get(request.user_id) or request.user_id
 
+
+    async def roster(self, peer):
+        """Return IDs only after Telegram has supplied a complete member list."""
+        if isinstance(peer, types.InputPeerChat):
+            result = await self.client(functions.messages.GetFullChatRequest(peer.chat_id))
+            roster = result.full_chat.participants
+            if not isinstance(roster, types.ChatParticipants):
+                raise SourceError("Telegram hid the basic group's member list")
+            ids = frozenset(p.user_id for p in roster.participants)
+            if len(ids) != len(roster.participants):
+                raise SourceError("Telegram returned duplicate members in the basic group")
+            return ids
+
+        result = await self.client(functions.channels.GetFullChannelRequest(peer))
+        info = result.full_chat
+        if not info.can_view_participants:
+            raise SourceError("Telegram does not allow this account to see the member list")
+        total = info.participants_count
+        if total is None or total < 0:
+            raise SourceError("Telegram omitted the total needed to verify the member list")
+
+        members = set()
+        while True:
+            offset = len(members)
+            page = await self.client(functions.channels.GetParticipantsRequest(
+                peer, types.ChannelParticipantsRecent(), offset=offset, limit=200, hash=0))
+            if not isinstance(page, types.channels.ChannelParticipants):
+                raise SourceError("Telegram omitted the requested participant page")
+            if page.count != total:
+                raise SourceError(f"Telegram reported {total} members but the participant list reports {page.count}")
+            for participant in page.participants:
+                if isinstance(participant, types.ChannelParticipantBanned):
+                    if participant.left or participant.banned_rights.view_messages or not isinstance(participant.peer, types.PeerUser):
+                        raise SourceError("Telegram included a non-member in the current member list")
+                    uid = participant.peer.user_id
+                elif isinstance(participant, (types.ChannelParticipant, types.ChannelParticipantSelf,
+                                              types.ChannelParticipantAdmin, types.ChannelParticipantCreator)):
+                    uid = participant.user_id
+                else:
+                    raise SourceError("Telegram returned an unexpected participant type")
+                members.add(uid)
+            if len(members) - offset != len(page.participants) or len(members) > total:
+                raise SourceError(f"Telegram returned overlapping or inconsistent pages after {offset} of {total} members")
+            if len(members) == total:
+                return frozenset(members)
+            if not page.participants:
+                raise SourceError(f"Telegram ended the list after {offset} of {total} members")
+
     async def member(self, peer, user):
         try:
             if isinstance(peer, types.InputPeerChannel):

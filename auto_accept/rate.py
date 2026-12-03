@@ -32,6 +32,7 @@ READS = (functions.help.GetConfigRequest, functions.updates.GetStateRequest,
          functions.messages.GetDialogFiltersRequest, functions.messages.GetDialogsRequest,
          functions.messages.GetMessagesRequest, functions.channels.GetMessagesRequest,
          functions.channels.GetChannelsRequest, functions.messages.GetChatsRequest,
+         functions.channels.GetFullChannelRequest, functions.channels.GetParticipantsRequest,
          functions.channels.GetParticipantRequest, functions.messages.GetFullChatRequest,
          functions.contacts.ResolveUsernameRequest, functions.messages.GetChatInviteImportersRequest)
 WRAPPERS = (functions.InvokeWithLayerRequest, functions.InitConnectionRequest, functions.InvokeWithoutUpdatesRequest)

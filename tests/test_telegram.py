@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 from telethon import errors, types
 
+from auto_accept.rate import classify
 from auto_accept.telegram import SourceError, Telegram, parse_ids
 
 
@@ -89,3 +90,40 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.api.folder(3), {-42: peer})
         with self.assertRaises(SourceError):
             await self.api.folder(12345)
+
+    def channel_info(self, total):
+        return SimpleNamespace(full_chat=SimpleNamespace(can_view_participants=True, participants_count=total))
+
+    def roster_page(self, total, ids):
+        return types.channels.ChannelParticipants(total, [types.ChannelParticipant(i, None) for i in ids], [], [])
+
+    async def test_complete_channel_roster_pages_with_paced_reads(self):
+        peer = types.InputPeerChannel(17, 8)
+        self.client.side_effect = [self.channel_info(201), self.roster_page(201, range(1, 201)),
+                                   self.roster_page(201, [201])]
+        self.assertEqual(await self.api.roster(peer), frozenset(range(1, 202)))
+        requests = [call.args[0] for call in self.client.await_args_list]
+        self.assertEqual([request.offset for request in requests[1:]], [0, 200])
+        self.assertTrue(all(not classify(request) for request in requests))
+
+    async def test_refuses_hidden_and_incomplete_rosters(self):
+        peer = types.InputPeerChannel(17, 8)
+        for pages in [
+            [SimpleNamespace(full_chat=SimpleNamespace(can_view_participants=False))],
+            [self.channel_info(None)],
+            [self.channel_info(3), self.roster_page(2, [1, 2])],
+            [self.channel_info(3), self.roster_page(3, [1, 2]), self.roster_page(3, [])],
+            [self.channel_info(3), self.roster_page(3, [1, 2]), self.roster_page(3, [2, 3])],
+        ]:
+            with self.subTest(pages=len(pages)), self.assertRaises(SourceError):
+                self.client.side_effect = pages
+                await self.api.roster(peer)
+
+    async def test_basic_group_complete_and_forbidden(self):
+        peer = types.InputPeerChat(15)
+        roster = types.ChatParticipants(15, [types.ChatParticipantCreator(42)], 1)
+        self.client.return_value = SimpleNamespace(full_chat=SimpleNamespace(participants=roster))
+        self.assertEqual(await self.api.roster(peer), {42})
+        self.client.return_value.full_chat.participants = types.ChatParticipantsForbidden(15)
+        with self.assertRaises(SourceError):
+            await self.api.roster(peer)
