@@ -7,7 +7,7 @@ import uuid
 
 from telethon import errors, functions
 
-from .audit import emit
+from .audit import emit, explain, failure
 
 
 class AccountPaused(RuntimeError):
@@ -134,7 +134,7 @@ class Gate:
 
             await self.kube.change(reserve, "budget")
             if recovered:
-                emit("interrupted_rpc_recovered", kind=recovered)
+                emit("interrupted_rpc_recovered", f"Recovered an interrupted Telegram {recovered} reservation from a previous pod. Reads can continue.", kind=recovered)
                 continue
             if not wait:
                 break
@@ -158,8 +158,12 @@ class Gate:
             signal = restriction(exc)
             if dispatched and write and isinstance(exc, (TimeoutError, OSError, asyncio.CancelledError)):
                 signal = "uncertain_write"
-            if dispatched:
-                emit("rpc_failed", method=method, error=type(exc).__name__)
+            expected = isinstance(exc, (errors.UserNotParticipantError, errors.HideRequesterMissingError,
+                                        errors.RandomIdDuplicateError, asyncio.CancelledError))
+            if dispatched and not expected:
+                emit("rpc_failed", f"Telegram request {method} failed. {explain(exc)}",
+                     level="error", method=method, operation="write" if write else "read",
+                     restriction=signal, **failure(exc))
             seconds = getattr(exc, "seconds", 0)
             raise
         finally:
@@ -181,5 +185,8 @@ class Gate:
                 return True
             await self.kube.change(finish, "budget")
             if signal:
-                emit("account_pause", reason=signal, wait_seconds=3600 if signal == "uncertain_write" else seconds + 60 if signal == "timed" else None,
+                message = {"manual": "Telegram reported an account restriction. All replicas are paused until the operator resolves it and acknowledges this hold.",
+                           "timed": f"Telegram requested a {seconds}-second wait. All replicas resume automatically after the additional 60-second margin.",
+                           "uncertain_write": "A write was interrupted with an unknown outcome. Reads can continue. Writes resume after one hour."}
+                emit("account_pause", message[signal], level="warning", reason=signal, wait_seconds=3600 if signal == "uncertain_write" else seconds + 60 if signal == "timed" else None,
                      resume_token=token if signal == "manual" else None)

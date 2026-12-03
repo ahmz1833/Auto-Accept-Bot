@@ -8,7 +8,7 @@ import time
 
 from telethon import errors, functions
 
-from .audit import emit
+from .audit import context, emit, explain, failure
 from .membership import MembershipCache
 from .telegram import SourceError
 from .rate import PolicyChanged, WriteBudgetReached, write_guard
@@ -83,8 +83,12 @@ class Worker:
                 previous = state.get("version")
                 state = await self.kube.change(lambda s: merge_snapshot(
                     s, rev, targets, allowed, queued, not cfg.dry_run, checked))
-                if state["version"] != previous:
-                    emit("policy_loaded", targets=len(targets), dry_run=cfg.dry_run)
+                event = "policy_refreshed" if state["version"] == previous else "policy_loaded"
+                emit(event, f"Policy available for {len(targets)} watched chats with {len(allowed)} whitelisted users and {len(queued)} queued removals.",
+                     targets=len(targets), whitelist_count=len(allowed), removal_count=len(queued),
+                     reference_groups=len(cfg.policy.references), dry_run=cfg.dry_run,
+                     policy_generation=state["version"], refresh_seconds=cfg.policy_refresh,
+                     snapshot_expires_at=checked + cfg.policy_ttl)
             except BaseException:
                 if not asyncio.current_task().cancelling():
                     await self.kube.change(lambda s: self.block(s))
@@ -111,7 +115,7 @@ class Worker:
                     s["jobs"][uid]["acked"] = True
                     return True
                 await self.kube.change(ack)
-                emit("queue_ack", user_id=int(uid), chat_id=cfg.receipt_chat)
+                emit("queue_ack", f"Removal checks finished in all watched chats for user {uid}. The control chat received a completion receipt.", user_id=int(uid), chat_id=cfg.receipt_chat)
         finally:
             write_guard.reset(guard_token)
 
@@ -122,6 +126,10 @@ class Worker:
 
     async def scan_chat(self, state, cfg, chat, lease):
         version = state["version"]
+        pending_count = eligible = 0
+        started = time.monotonic()
+        emit("scan_started", f"Checking queued removals and pending join requests in chat {chat}.",
+             chat_id=chat, dry_run=cfg.dry_run)
         peer = await self.api.chat(chat)
         active = {uid for uid in state["queued"] if cfg.dry_run or not state["jobs"][str(uid)]["acked"]}
         for uid in sorted(active):
@@ -129,13 +137,19 @@ class Worker:
             if not cfg.dry_run and chat in job["done"]:
                 continue
             try:
-                present = await self.api.member(peer, uid)
+                with context(user_id=uid, operation="check_removal_membership"):
+                    present = await self.api.member(peer, uid)
             except ValueError as exc:
-                emit("kick_unresolved", chat_id=chat, user_id=uid, error=type(exc).__name__)
+                emit("kick_unresolved", f"Could not resolve queued user {uid} in chat {chat}. The removal stays pending for the next scan.", level="warning", chat_id=chat, user_id=uid, **failure(exc))
                 self.shard_ok = False
                 continue
             if present:
-                emit("kick_intent", chat_id=chat, user_id=uid, dry_run=cfg.dry_run)
+                action = "Dry-run would remove" if cfg.dry_run else "Preparing to remove"
+                emit("kick_intent", f"{action} queued user {uid} from chat {chat}.",
+                     chat_id=chat, user_id=uid, dry_run=cfg.dry_run)
+            else:
+                emit("kick_absent", f"Queued user {uid} is already absent from chat {chat}. No removal is necessary.",
+                     chat_id=chat, user_id=uid)
             if cfg.dry_run:
                 continue
             if present:
@@ -152,10 +166,11 @@ class Worker:
                     lease.check()
                 guard_token = write_guard.set(guard_kick)
                 try:
-                    await self.api.kick(peer, uid)
+                    with context(user_id=uid, operation="remove_user"):
+                        await self.api.kick(peer, uid)
                 finally:
                     write_guard.reset(guard_token)
-                emit("kick_sent", chat_id=chat, user_id=uid)
+                emit("kick_sent", f"Telegram accepted the removal of user {uid} from chat {chat}.", chat_id=chat, user_id=uid)
             def done(s):
                 item = self.current_job(s, version, uid, job["id"])
                 if chat in item["done"]:
@@ -165,7 +180,10 @@ class Worker:
             await self.kube.change(done)
         allowed = set(state["allowed"])
         async for uid, user in self.api.pending(peer):
+            pending_count += 1
             if uid in active:
+                emit("request_pending", f"User {uid} is in the removal queue. Leaving the join request pending in chat {chat}.",
+                     chat_id=chat, user_id=uid, reason="queued_removal")
                 continue
             expires = None
             reason = "whitelist" if uid in allowed else None
@@ -177,7 +195,11 @@ class Worker:
                         reason = "reference"
                         break
             if reason:
-                emit("approve_intent", chat_id=chat, user_id=uid, reason=reason, dry_run=cfg.dry_run)
+                eligible += 1
+                evidence = "the user is on the whitelist" if reason == "whitelist" else f"membership in reference group {group} was confirmed"
+                action = "Dry-run would approve" if cfg.dry_run else "Preparing to approve"
+                emit("approve_intent", f"{action} user {uid} in chat {chat} because {evidence}.",
+                     chat_id=chat, user_id=uid, reason=reason, dry_run=cfg.dry_run)
                 if not cfg.dry_run:
                     async def guard_approval():
                         await self.guard(version, lease)
@@ -185,10 +207,22 @@ class Worker:
                             raise PolicyChanged
                     guard_token = write_guard.set(guard_approval)
                     try:
-                        await self.api.approve(peer, user)
+                        with context(user_id=uid, operation="approve_request"):
+                            approved = await self.api.approve(peer, user)
                     finally:
                         write_guard.reset(guard_token)
-                    emit("approved", chat_id=chat, user_id=uid)
+                    if approved:
+                        emit("approved", f"Telegram approved the join request for user {uid} in chat {chat}.",
+                             chat_id=chat, user_id=uid)
+                    else:
+                        emit("request_already_handled", f"The join request for user {uid} in chat {chat} had already been handled.",
+                             chat_id=chat, user_id=uid)
+            else:
+                emit("request_pending", f"Leaving user {uid}'s request pending in chat {chat}. The user did not match the whitelist or any reference group.",
+                     chat_id=chat, user_id=uid, reason="no_matching_rule")
+        emit("scan_completed", f"Finished chat {chat}. Checked {pending_count} join requests; {eligible} qualified for approval.",
+             chat_id=chat, dry_run=cfg.dry_run, pending_requests=pending_count, eligible=eligible,
+             queued_removals=len(active), duration_seconds=round(time.monotonic()-started, 1))
 
     @staticmethod
     def current_job(state, version, uid, job_id):
@@ -212,9 +246,10 @@ class Worker:
                     continue
                 await self.guard(version, lease)
                 try:
-                    await self.scan_chat(state, cfg, chat, lease)
+                    with context(chat_id=chat, shard=shard, dry_run=cfg.dry_run):
+                        await self.scan_chat(state, cfg, chat, lease)
                 except (errors.ChatAdminRequiredError, ValueError) as exc:
-                    emit("chat_scan_failed", chat_id=chat, error=type(exc).__name__)
+                    emit("chat_scan_failed", f"Scan of chat {chat} could not finish. {explain(exc)} It will be retried.", level="error", chat_id=chat, shard=shard, dry_run=cfg.dry_run, **failure(exc))
                     self.shard_ok = False
                     continue
                 def mark(s):
@@ -260,7 +295,10 @@ class Worker:
                     self.control_ok = False
                 else:
                     self.shard_ok = False
-                emit("cycle_paused", component="policy" if controller else "moderation",
-                     error=type(exc).__name__, reason=str(exc) if isinstance(exc, SourceError) else None)
-                await asyncio.sleep(30 if isinstance(exc, WriteBudgetReached) else 10)
+                component = "policy refresh" if controller else "moderation scan"
+                reason = str(exc) if isinstance(exc, SourceError) else explain(exc)
+                retry = 30 if isinstance(exc, WriteBudgetReached) else 10
+                emit("cycle_paused", f"Paused the {component}. {reason} Retrying after {retry} seconds.",
+                     level="warning", component=component, retry_seconds=retry, **failure(exc))
+                await asyncio.sleep(retry)
             await asyncio.sleep(3)

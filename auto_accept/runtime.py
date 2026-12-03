@@ -9,7 +9,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from . import health
-from .audit import emit
+from .audit import emit, explain, failure
 from .config import Config
 from .kube import Kubernetes
 from .rate import AccountPaused, Gate
@@ -42,7 +42,7 @@ def credentials():
 
 async def active(kube, lease, spec, index, status):
     slot, session, api_id, api_hash, fingerprint = spec
-    emit("session_claimed", slot=slot)
+    emit("session_claimed", f"Claimed Telegram session slot {slot}. Connecting under the shared account limit.", slot=slot)
     # A stable binding also catches accidental aliasing during rolling upgrades.
     def bind(state):
         slots = state.setdefault("slots", {})
@@ -78,10 +78,10 @@ async def active(kube, lease, spec, index, status):
             state["account_id"] = me.id
             return True
         await kube.change(same_account, "budget")
-        emit("telegram_authorized", slot=slot)
+        emit("telegram_authorized", f"Telegram confirmed authorization for session slot {slot}.", slot=slot)
         api = Telegram(client, me.id)
         worker = Worker(kube, api, settings, lease, index, int(os.environ["SHARDS"]))
-        emit("worker_active", slot=slot)
+        emit("worker_active", "Session ready. Starting policy refresh and chat scanning.", slot=slot, dry_run=cfg.dry_run)
         tasks = [asyncio.create_task(worker.loop(role)) for role in (True, False)]
         try:
             while client.is_connected() and all(not task.done() for task in tasks):
@@ -133,10 +133,10 @@ async def run():
                         break
                 else:
                     if not waiting_for_slot:
-                        emit("waiting_for_session_slot")
+                        emit("waiting_for_session_slot", "All session slots are held. Retrying in 15 seconds while the previous lease expires or is released.", retry_seconds=15)
                     waiting_for_slot = True
             except Exception as exc:
-                emit("worker_waiting", error=type(exc).__name__)
+                emit("worker_waiting", f"Worker initialization paused. {explain(exc)} Retrying in 15 seconds.", level="warning", retry_seconds=15, **failure(exc))
             await asyncio.sleep(15)
     finally:
         beat.cancel()

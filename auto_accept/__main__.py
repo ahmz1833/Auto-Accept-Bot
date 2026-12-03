@@ -4,7 +4,7 @@ import logging
 import os
 
 from . import health
-from .audit import emit
+from .audit import emit, explain, failure
 from .config import Config
 
 
@@ -21,13 +21,13 @@ def main():
             Config.load(args.config)
             print("Policy valid")
         else:
-            emit("worker_starting")
+            emit("worker_starting", "Worker process started. Opening the local configuration and Kubernetes client.")
             from .runtime import run
             asyncio.run(run())
     except (asyncio.CancelledError, KeyboardInterrupt):
         return 0
     except Exception as exc:
-        emit("startup_failed", error=type(exc).__name__)
+        emit("startup_failed", f"Startup failed. {explain(exc)} The process will exit.", level="error", **failure(exc))
         return 1
     return 0
 

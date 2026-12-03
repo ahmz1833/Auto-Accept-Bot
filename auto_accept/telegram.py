@@ -90,7 +90,7 @@ class Telegram:
             raise SourceError("configured chat unavailable")
         if self.dialogs is None:
             self.dialogs = aiter(self.client.iter_dialogs())
-            emit("dialog_lookup_started", chat_id=chat_id)
+            emit("dialog_lookup_started", f"Looking through visible Telegram chats for configured chat {chat_id}.", chat_id=chat_id)
         while chat_id not in self.chats:
             try:
                 dialog = await anext(self.dialogs)
@@ -151,7 +151,8 @@ class Telegram:
                 peer=peer, user_id=user, approved=True,
             ))
         except errors.HideRequesterMissingError:
-            pass  # An administrator or an earlier attempt already handled the request.
+            return False  # The request was already handled.
+        return True
 
     async def kick(self, peer, user_id):
         if user_id == self.self_id:
